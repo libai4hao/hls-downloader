@@ -117,6 +117,10 @@ jobs:
           & (Join-Path $full 'hls_download.exe') --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Portable CLI smoke test failed" }
           Copy-Item README.md, config.example.json $full/
+          # GUI 弹窗脱敏冒烟：无显示环境直接驱动 _poll_queue 的 __error__ 分支，
+          # 断言 messagebox 收到的是脱敏后文本（不依赖 Tk 主循环与真实弹窗）。
+          python tools/smoke_gui_error_redaction.py (Resolve-Path $full).Path
+          if ($LASTEXITCODE -ne 0) { throw "GUI error redaction smoke test failed" }
           $gui = Start-Process -FilePath (Resolve-Path (Join-Path $full 'hls_download_gui.exe')) -PassThru
           Start-Sleep -Seconds 5
           if ($gui.HasExited -and $gui.ExitCode -ne 0) { throw "Portable GUI startup smoke test failed: $($gui.ExitCode)" }

@@ -4,6 +4,8 @@
 
 > **后续变更（v1.12.1）**：本文记录的「四路并行构建 + 4 个 zip」已调整为「test 与 prepare-ffmpeg 并行 + 三路构建 + 3 个 zip」，独立 `hls-downloader-gui.zip` 不再发行。原因与实测数据见 `doc/迭代计划.md` V1.12.1 小节、`doc/发布SOP.md`、`BUILDING.md`。本文其余内容（代码安全改造、spec 重构）仍然有效。
 
+> **补充审查（v1.12.1 之后，随 v1.12.2 发布）**：见文末「第三轮审查修复」小节。
+
 ## 已实施
 
 | 改造项 | 落地方式 |
@@ -39,3 +41,32 @@
 - yt-dlp 使用完整 `collect_all("yt_dlp")`，不按猜测排除 extractor；体积裁剪需要先建立目标站点 extractor 回归集。
 - UPX 保持关闭，降低杀软误报与运行时兼容风险。
 - CLI / GUI 独立完整包继续保留，Portable 与 Portable Slim 作为新增发行物。
+- CLI 单条下载模式的控制台回显不做脱敏（批量路径已脱敏）：CLI 是用户自己输入 URL 的交互场景，历史文件与失败清单均已脱敏，控制台暴露面有限。
+
+---
+
+## 第三轮审查修复（v1.12.1 之后）
+
+对 v1.12.0→v1.12.1 全部改动（`8a33d14`…`2cde686`）做代码审查，发现并修复六处问题，已合入 `main`（`6957e34`）。
+
+| # | 问题 | 修复 |
+|---|------|------|
+| 1 | **GUI 错误弹窗绕过脱敏**（重要）：`__error__` 分支里 `messagebox.showerror` 用未脱敏原文，同一字符串在日志框脱敏、弹窗明文，击穿 `_redact_sensitive_text` 的目的（弹窗常含 yt-dlp 报错内嵌的签名 URL） | 弹窗前先过 `_redact_sensitive_text`（`gui.py` `_poll_queue`） |
+| 2 | **队列淘汰可能丢关键事件**：`_queue_put` / `_QueueLogHandler` 拥塞时盲取最旧一条丢弃，可能恰好是已排队未消费的 `__error__`/`__status__`；"critical" 只保护本次要塞入的消息 | `_queue_put` 重写为持 `_qlock` 原子「取出→按优先级淘汰（普通日志 > 进度 > 关键事件）→原序放回→插入」；队列里全是关键事件时普通消息放弃插入；`_QueueLogHandler` 改复用 `App._queue_put` |
+| 3 | **大写 scheme 不脱敏**：`https?://` 正则区分大小写，`HTTP://EXAMPLE.COM/v?token=...` 原样进日志（yt-dlp 会回显用户输入的 URL） | 正则加 `re.IGNORECASE` |
+| 4 | **tkinter 缺失时 UTF-8 兜底未生效**：`_ensure_console_utf8()` 在 `main()` 里，而 `import tkinter` 失败的中文 `SystemExit` 更早打印 | 调用提前到 `gui.py` 模块顶部 import tkinter 之前 |
+| 5 | **CLI 批量控制台回显未脱敏**：`[{i}/{M}] 开始下载/下载失败` 两行直接打印带签名 token 的原始 URL | URL 与错误文本均过 `_redact_sensitive_text`；单条路径保持现状（见「有意保留」） |
+| 6 | **staging 兜底扫描移入残片**：`requested_downloads` 缺失时兜底扫描把 staging 里所有文件移出，包括 `.part`/`.ytdl` 残片（会被改名落在输出目录） | 新增 `_looks_like_media_file()`，只认音视频扩展名（含 `.mpd`） |
+
+### 验证
+
+- `pytest -q`：49 passed / 1 skipped（原 41，净增 8：弹窗脱敏、队列淘汰语义 4 例、大写 scheme、批量日志脱敏、残片过滤）。
+- `PYTHONIOENCODING=cp1252`：`hls_download.py --help` 退出 0；模拟无 tkinter 的中文报错正常打印。
+- 代码地图行号重算（97 处引用更新）并脚本抽验函数范围。
+- 新增 `tools/smoke_gui_error_redaction.py`：CI 无显示环境下直接驱动 `_poll_queue` 的 `__error__` 分支，断言弹窗 payload 脱敏（接入 `build-portable-full` 冒烟）。
+- 新增 `tools/smoke_queue_stress.py`：队列淘汰高负载冒烟（见下）。
+
+### 有意保留（本轮新增）
+
+- 队列满且全是关键事件时，`critical=True` 的消息会挤掉最旧一条关键事件（保底不丢本次）；普通消息直接放弃插入。容量 5000 + 每 100ms 消费 300 条的配置下，「全是关键事件且持续拥塞」需单条下载内数百个未消费错误同时发生，实际不可达。
+- `_set_progress` 在 `concurrent_fragment_downloads=16` 下分片乱序完成时进度条理论上会回跳（`fragment_index` 非严格单调）。属显示层瑕疵，改动需维护已完成分片集合，暂不处理。
