@@ -190,6 +190,18 @@ def test_run_batch_pre_stop_skips_download(monkeypatch):
     ) == (0, 0, None)
 
 
+def test_run_batch_logs_redacted_urls(monkeypatch):
+    monkeypatch.setattr(h, "_download_one", lambda *a, **k: "boom")
+    logs = []
+    h._run_batch(
+        [("https://example.com/v?token=SECRET", None)], {}, "out", False,
+        "history", False, 0, log=logs.append,
+    )
+    joined = "\n".join(logs)
+    assert "SECRET" not in joined
+    assert "token=REDACTED" in joined
+
+
 def test_run_batch_keeps_successes_when_cancelled_during_retry(monkeypatch):
     stop = threading.Event()
     attempts = []
@@ -386,6 +398,41 @@ def test_download_one_basename_keeps_file_in_staging(tmp_path, monkeypatch):
     assert os.path.dirname(staging_dir) == str(out_dir)
 
 
+def test_download_one_fallback_scan_skips_part_files(tmp_path, monkeypatch):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    captured = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            captured["outtmpl"] = opts["outtmpl"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            # 成功返回但不报 requested_downloads，且 staging 留有残片
+            staging = os.path.dirname(captured["outtmpl"])
+            with open(os.path.join(staging, "leftover.part"), "wb") as f:
+                f.write(b"partial")
+            with open(os.path.join(staging, "clip.ytdl"), "wb") as f:
+                f.write(b"state")
+            return {}
+
+    fake = types.ModuleType("yt_dlp")
+    fake.YoutubeDL = FakeYDL
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+    entry, err = h._download_one(
+        "http://example.com", {}, str(out_dir), False,
+        str(tmp_path / "history.log"), False, "clip.mp4",
+    )
+    assert err is None
+    assert [p.name for p in out_dir.iterdir()] == []  # 残片不得移入输出目录
+
+
 def test_download_one_cancels_from_progress_hook(tmp_path, monkeypatch):
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -525,9 +572,10 @@ def test_gui_reports_cancelled_download(tmp_path, monkeypatch):
     gui = _load_gui()
     app = gui.App.__new__(gui.App)
     app.q = queue.Queue()
+    app._qlock = threading.Lock()
     app.stop_evt = threading.Event()
     app._tmp_cookie = None
-    monkeypatch.setattr(gui, "_build_logger", lambda q: None)
+    monkeypatch.setattr(gui, "_build_logger", lambda put: None)
     monkeypatch.setattr(gui.h, "_setup_ytdlp", lambda: None)
     monkeypatch.setattr(gui.h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
     monkeypatch.setattr(gui.h, "_load_config", lambda: {})
@@ -548,11 +596,12 @@ def test_gui_removes_temp_cookie_when_initialization_fails(tmp_path, monkeypatch
     gui = _load_gui()
     app = gui.App.__new__(gui.App)
     app.q = queue.Queue()
+    app._qlock = threading.Lock()
     app.stop_evt = threading.Event()
     app._tmp_cookie = None
     temp_cookie = tmp_path / "cookies.tmp"
     temp_cookie.write_text("secret", encoding="utf-8")
-    monkeypatch.setattr(gui, "_build_logger", lambda q: None)
+    monkeypatch.setattr(gui, "_build_logger", lambda put: None)
     monkeypatch.setattr(gui.h, "_setup_ytdlp", lambda: None)
     monkeypatch.setattr(gui.h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
     monkeypatch.setattr(gui.h, "_is_json_cookie_file", lambda path: True)
@@ -565,6 +614,76 @@ def test_gui_removes_temp_cookie_when_initialization_fails(tmp_path, monkeypatch
     monkeypatch.setattr(gui.h, "_resolve_path", bad_path)
     app._download(["http://example.com"], str(tmp_path), None, "cookies.json", None, False)
     assert not temp_cookie.exists()
+
+
+# --- GUI：错误弹窗与日志同等脱敏 / 队列淘汰不丢关键事件 ---
+
+def test_gui_error_payload_redacted_before_show(monkeypatch):
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    shown = {}
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda title, msg: shown.update(msg=msg))
+    app.status_var = types.SimpleNamespace(set=lambda v: None)
+    appended = []
+    monkeypatch.setattr(app, "_append_log", appended.append)
+    app.q = queue.Queue()
+    app._qlock = threading.Lock()
+    app.q.put(("__error__", "failed https://x.com/v?token=SECRET"))
+    root = types.SimpleNamespace(after=lambda *a: None)
+    app.root = root
+    app.worker = None
+    app._closing = False
+    app._poll_queue()
+    assert shown["msg"] == "failed https://x.com/v?token=REDACTED"
+    assert any("SECRET" not in m for m in appended)
+
+
+def test_gui_queue_put_never_evicts_critical_for_log():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue(maxsize=1)
+    app._qlock = threading.Lock()
+    app._queue_put(("__error__", "critical-first"))
+    app._queue_put("plain log message")  # 队列满且只有关键事件：普通消息应被放弃
+    assert app.q.qsize() == 1
+    assert app.q.get_nowait() == ("__error__", "critical-first")
+
+
+def test_gui_queue_put_critical_evicts_oldest_plain_log():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue(maxsize=2)
+    app._qlock = threading.Lock()
+    app._queue_put("old log")
+    app._queue_put("new log")
+    app._queue_put(("__status__", "status"), critical=True)
+    items = [app.q.get_nowait() for _ in range(2)]
+    assert items == ["new log", ("__status__", "status")]  # 最旧普通日志被挤掉
+
+
+def test_gui_queue_put_progress_evicted_before_status():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue(maxsize=2)
+    app._qlock = threading.Lock()
+    app._queue_put(("__progress__", {}))
+    app._queue_put(("__error__", "err"))
+    app._queue_put(("__status__", "status"), critical=True)
+    items = [app.q.get_nowait() for _ in range(2)]
+    assert ("__error__", "err") in items and ("__status__", "status") in items
+
+
+def test_gui_queue_put_preserves_order_of_survivors():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue(maxsize=3)
+    app._qlock = threading.Lock()
+    app._queue_put("a")
+    app._queue_put(("__status__", "s"))
+    app._queue_put("b")
+    app._queue_put(("__error__", "e"), critical=True)  # 满了：挤掉最旧普通日志 "a"
+    items = [app.q.get_nowait() for _ in range(3)]
+    assert items == [("__status__", "s"), "b", ("__error__", "e")]
 
 
 def test_gui_close_waits_for_worker_without_deleting_live_cookie(monkeypatch):
@@ -650,6 +769,12 @@ def test_redact_sensitive_query_parameters_in_log_urls():
     assert "quality=720" in value
     assert "REDACTED" in value
     assert value.endswith(".")
+
+
+def test_redact_sensitive_text_matches_uppercase_scheme():
+    value = h._redact_sensitive_text("HTTP://EXAMPLE.COM/v?token=abc")
+    assert "abc" not in value
+    assert "token=REDACTED" in value
 
 # --- _ensure_console_utf8：非 UTF-8 控制台打印中文不崩 ---
 

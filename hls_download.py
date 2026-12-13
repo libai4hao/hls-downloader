@@ -154,7 +154,8 @@ def _redact_sensitive_text(text):
     """脱敏日志文本中的 URL 凭据参数，避免签名链接/令牌进入 GUI 日志。"""
     sensitive = {"token", "access_token", "refresh_token", "auth", "authorization",
                  "signature", "sig", "key", "apikey", "api_key", "password", "passwd"}
-    url_pattern = re.compile(r"https?://[^\s<>\"']+")
+    # IGNORECASE：yt-dlp 会原样回显用户输入的大写 scheme URL（HTTP://...）
+    url_pattern = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
     def replace(match):
         raw = match.group(0)
@@ -211,6 +212,11 @@ def _as_bool(value, default=True):
             return True
         return default
     return bool(value)
+
+
+def _looks_like_media_file(name):
+    """按扩展名判断 staging 里的文件是不是成品（排除 .part/.ytdl 等下载残片）。"""
+    return name.lower().endswith(_VIDEO_EXTS) or name.lower().endswith((".mpd", ".json"))
 
 
 def _is_json_cookie_file(path):
@@ -527,10 +533,11 @@ def _download_one(url, ydl_opts, out_dir, history_enabled, history_file, overwri
                     p = _move_to_final(src, out_dir, overwrite)
                     final_path = final_path or p
         # 回退：拿不到 requested_downloads 时，扫 staging 里的成品文件
+        # （只认媒体扩展名，避免把 .part/.ytdl 残片当成品移进输出目录）
         if final_path is None:
             for fn in sorted(os.listdir(staging_dir)):
                 src = os.path.join(staging_dir, fn)
-                if os.path.isfile(src):
+                if os.path.isfile(src) and _looks_like_media_file(fn):
                     _raise_if_stopped(stop_evt)
                     p = _move_to_final(src, out_dir, overwrite)
                     final_path = final_path or p
@@ -592,7 +599,7 @@ def _run_batch(items, ydl_opts, out_dir, history_enabled, history_file, overwrit
     for i, (url, name) in enumerate(items, 1):
         if stop_evt is not None and stop_evt.is_set():
             break  # 停止：剩余条目不下载、不记失败
-        log(f"[{i}/{len(items)}] 开始下载: {url}")
+        log(f"[{i}/{len(items)}] 开始下载: {_redact_sensitive_text(url)}")
         try:
             err = _dl(url, name)
         except DownloadCancelled:
@@ -602,7 +609,7 @@ def _run_batch(items, ydl_opts, out_dir, history_enabled, history_file, overwrit
             ok += 1
         else:
             pending.append((url, name))
-            log(f"[{i}/{len(items)}] 下载失败: {url}（{err}）")
+            log(f"[{i}/{len(items)}] 下载失败: {_redact_sensitive_text(url)}（{_redact_sensitive_text(err)}）")
     if stop_evt is not None and stop_evt.is_set():
         log("已停止。")
         return ok, 0, None

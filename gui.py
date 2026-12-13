@@ -8,6 +8,9 @@ import threading
 
 import hls_download as h
 
+# 尽早切换控制台编码：tkinter 缺失时的中文报错同样要能在非 UTF-8 控制台打印
+h._ensure_console_utf8()
+
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -25,30 +28,33 @@ def _configured_out_dir():
 
 
 class _QueueLogHandler(logging.Handler):
-    """把 yt-dlp 的日志消息推入 queue，供主线程回显。"""
+    """把 yt-dlp 的日志消息经 App._queue_put 推入 UI 队列，供主线程回显。"""
 
-    def __init__(self, q):
+    def __init__(self, put):
         super().__init__()
-        self.q = q
+        self._put = put
 
     def emit(self, record):
-        try:
-            self.q.put_nowait(h._redact_sensitive_text(record.getMessage()))
-        except queue.Full:
-            # 日志拥塞时丢弃最旧的普通日志，不能阻塞 yt-dlp 下载线程。
-            try:
-                self.q.get_nowait()
-                self.q.put_nowait(h._redact_sensitive_text(record.getMessage()))
-            except (queue.Empty, queue.Full):
-                pass
+        self._put(h._redact_sensitive_text(record.getMessage()))
 
 
-def _build_logger(q):
+def _build_logger(put):
     logger = logging.getLogger("hls_gui_ytdlp")
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
-    logger.addHandler(_QueueLogHandler(q))
+    logger.addHandler(_QueueLogHandler(put))
     return logger
+
+
+def _pick_evictable(items):
+    """挑最旧的可牺牲消息下标：普通日志（str）优先，其次进度；全是关键事件返回 None。"""
+    for i, item in enumerate(items):
+        if not isinstance(item, tuple):
+            return i
+    for i, item in enumerate(items):
+        if isinstance(item, tuple) and item[0] == "__progress__":
+            return i
+    return None
 
 
 class App:
@@ -56,6 +62,7 @@ class App:
         self.root = root
         self.root.title("HLS 视频下载器")
         self.q = queue.Queue(maxsize=QUEUE_MAXSIZE)
+        self._qlock = threading.Lock()  # 保护队列淘汰的「取出→放回」原子性
         self.stop_evt = threading.Event()
         self.worker = None
         self._progress_title = None
@@ -124,18 +131,36 @@ class App:
             self.cookie_var.set(f)
 
     def _queue_put(self, item, critical=False):
-        """跨线程投递 UI 消息；队列满时优先保留状态/错误等关键事件。"""
-        try:
-            self.q.put_nowait(item)
-            return
-        except queue.Full:
-            if not critical:
+        """跨线程投递 UI 消息；队列满时挤掉最旧的普通日志/进度腾位。
+
+        全程持锁做「取出→淘汰→原序放回→插入」，保证已在队列里排队的状态/错误等
+        关键事件不被普通日志挤掉；仅当队列里全是关键事件时，critical 消息才挤掉
+        最旧一条，普通消息则放弃插入。
+        """
+        with self._qlock:
+            try:
+                self.q.put_nowait(item)
                 return
-        try:
-            self.q.get_nowait()
+            except queue.Full:
+                pass
+            drained = []
+            while True:
+                try:
+                    drained.append(self.q.get_nowait())
+                except queue.Empty:
+                    break
+            drop = _pick_evictable(drained)
+            if drop is None and not critical:
+                # 队列里全是状态/错误：普通消息不与之争抢，原样放回
+                for it in drained:
+                    self.q.put_nowait(it)
+                return
+            if drop is None:
+                drop = 0  # critical 保底：挤掉最旧一条关键事件，确保本次入队
+            del drained[drop]
+            for it in drained:
+                self.q.put_nowait(it)
             self.q.put_nowait(item)
-        except (queue.Empty, queue.Full):
-            pass
 
     def _poll_queue(self):
         """主线程统一消费队列：str=日志，__status__=状态栏，__progress__=进度，__error__=弹框。"""
@@ -150,6 +175,7 @@ class App:
                     elif kind == "__progress__":
                         self._set_progress(payload)
                     elif kind == "__error__":
+                        payload = h._redact_sensitive_text(payload)
                         self._append_log(payload)
                         self.status_var.set("❌ 失败")
                         messagebox.showerror("错误", payload)
@@ -298,7 +324,7 @@ class App:
                 # 重试由外层 _run_single/_run_batch 控制，yt-dlp 内部不再叠加
                 "retries": 0,
                 "fragment_retries": 0,
-                "logger": _build_logger(self.q),
+                "logger": _build_logger(self._queue_put),
                 "progress_hooks": [lambda d: self._progress_hook(d, prefix)],
             }
 
@@ -375,7 +401,6 @@ class App:
 
 
 def main():
-    h._ensure_console_utf8()
     root = tk.Tk()
     App(root)
     root.mainloop()
