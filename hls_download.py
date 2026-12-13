@@ -581,7 +581,7 @@ def _run_single(url, name, ydl_opts, out_dir, history_enabled, history_file, ove
     while err is not None and attempt <= retries:
         _raise_if_stopped(stop_evt)
         attempt += 1
-        log(f"第 {attempt - 1} 次重试: {url}")
+        log(f"第 {attempt - 1} 次重试: {_redact_sensitive_text(url)}")
         err = _dl(url, name)
     return err
 
@@ -656,7 +656,7 @@ def _interactive_download(ydl_opts, out_dir, history_enabled, history_file, retr
         err = _run_single(url, name, ydl_opts, out_dir, history_enabled,
                           history_file, False, retries)
         if err is not None:
-            print(f"下载失败：{err}")
+            print(f"下载失败：{_redact_sensitive_text(err)}")
         else:
             print("下载成功。")
 

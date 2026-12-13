@@ -66,6 +66,7 @@ class App:
         self.stop_evt = threading.Event()
         self.worker = None
         self._progress_title = None
+        self._seen_fragments = set()
         self._closing = False
         self._tmp_cookie = None
 
@@ -194,8 +195,9 @@ class App:
         """根据 yt-dlp progress_hooks 的 dict 刷新进度条与状态栏。
 
         进度源优先级：
-        1. HLS 分片进度 fragment_index/fragment_count —— 单调、稳定，不会因
-           yt-dlp 的 total_bytes_estimate 逐片估算而回退/忽快忽慢（动画异常根因）；
+        1. HLS 分片进度 —— 以「已见分片号集合」计数 / fragment_count，单调不回退
+           （concurrent_fragment_downloads 下 yt-dlp 的 fragment_index 乱序完成，
+           直接用 index/count 会回跳）；
         2. yt-dlp 的 _percent_str（普通 HTTP 下载，最准）；
         3. downloaded_bytes / total_bytes（或 total_bytes_estimate）字节推算；
         4. live 流（无总片数、无总字节）—— 只显示已下载字节数，不设进度百分比。
@@ -203,14 +205,19 @@ class App:
         if d.get("_reset"):
             self.progress["value"] = 0
             self._progress_title = None
+            self._seen_fragments = set()
             return
 
         pct = None
         frag_index = d.get("fragment_index")
         frag_count = d.get("fragment_count")
         if frag_count:
-            # HLS 分片进度：fragment_index 单调递增到 fragment_count，最稳
-            pct = (frag_index or 0) / frag_count * 100
+            # 已见分片号计数：乱序完成下仍单调递增
+            if not hasattr(self, "_seen_fragments"):
+                self._seen_fragments = set()
+            if frag_index:
+                self._seen_fragments.add(frag_index)
+            pct = min(len(self._seen_fragments), frag_count) / frag_count * 100
         if pct is None and d.get("_percent_str"):
             try:
                 pct = float(d["_percent_str"].rstrip("%"))
@@ -234,6 +241,7 @@ class App:
                 self.status_var.set(f"{prefix}{self._progress_title}  {pct:.1f}%")
             elif not frag_count and live_done > 0:
                 self.status_var.set(f"{prefix}{self._progress_title}  已下载 {live_done:.1f} MB")
+            # HLS 分片下载但百分比尚未可用（_reset 后首帧）时不覆盖标题
             else:
                 self.status_var.set(f"{prefix}{self._progress_title}")
         elif pct is not None:

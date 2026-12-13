@@ -559,6 +559,84 @@ def test_run_single_stops_before_first_attempt(monkeypatch):
         )
 
 
+def test_run_single_retry_log_redacts_url(monkeypatch):
+    attempts = []
+    logs = []
+
+    def fake_download(url, *args, **kwargs):
+        attempts.append(url)
+        return "err"
+
+    monkeypatch.setattr(h, "_download_one", fake_download)
+    h._run_single(
+        "https://example.com/v?token=SECRET", None, {}, "out", False,
+        "history", False, 1, log=logs.append,
+    )
+    joined = "\n".join(logs)
+    assert "SECRET" not in joined
+    assert "token=REDACTED" in joined
+    assert len(attempts) == 2  # 首次 + 1 次重试
+
+
+# --- GUI：进度条分片计数单调不回跳 ---
+
+def test_gui_progress_counts_seen_fragments_monotonically():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    values = []
+
+    class FakeProgress:
+        value = 0
+
+        def __setitem__(self, key, val):
+            self.value = val
+            values.append(val)
+
+        def __getitem__(self, key):
+            return self.value
+
+    app.progress = FakeProgress()
+    app._progress_title = None
+    app._seen_fragments = set()
+    app.status_var = types.SimpleNamespace(set=lambda v: None)
+
+    # 16 并发乱序完成：3 → 1 → 7 → 3 → 12（4 个不同分片）
+    for idx in (3, 1, 7, 3, 12):
+        app._set_progress({"fragment_index": idx, "fragment_count": 20,
+                           "status": "downloading"})
+    assert values == sorted(values), f"进度回跳: {values}"
+    assert values[-1] == pytest.approx(4 / 20 * 100)  # 去重后 4 个分片
+
+
+def test_gui_progress_reset_clears_fragment_set():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+
+    class FakeProgress:
+        def __setitem__(self, key, val):
+            pass
+
+    app.progress = FakeProgress()
+    app._progress_title = "old"
+    app._seen_fragments = {1, 2, 3}
+    app.status_var = types.SimpleNamespace(set=lambda v: None)
+    app._set_progress({"_reset": True})
+    assert app._seen_fragments == set()
+    assert app._progress_title is None
+
+
+def test_gui_progress_live_stream_unaffected():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.progress = types.SimpleNamespace()
+    app._progress_title = "live"
+    app._seen_fragments = set()
+    shown = []
+    app.status_var = types.SimpleNamespace(set=shown.append)
+    app._set_progress({"downloaded_bytes": 5 * 1048576, "status": "downloading"})
+    assert any("5.0 MB" in s for s in shown)
+
+
 # --- GUI：配置目录、取消状态和关闭超时 ---
 
 def test_gui_uses_configured_out_dir(tmp_path, monkeypatch):
