@@ -63,7 +63,8 @@ git push origin main --tags
 
 1. **test** 与 **prepare-ffmpeg** 并行（两者互不依赖）：`test` 安装 `requirements-build.txt` 锁定依赖 → 跑 `pytest -q`；`prepare-ffmpeg` 下载固定版本 FFmpeg（gyan.dev essentials，**先校验 SHA256**）→ 解压成 `ffmpeg-*/bin/` 结构 → 作为短期 artifact `verified-ffmpeg` 上传（保留 1 天）；
 2. 三个构建 job **并行**（各自独立 `windows-latest` runner 与独立 `--workpath`），三者都依赖 `test`，含 ffmpeg 的两个还依赖 `prepare-ffmpeg`：
-   - **build-cli** / **build-portable-full**：复用 `verified-ffmpeg`，`HLS_BUNDLE_FFMPEG=1`，跑 CLI `--help` 与 GUI 启动冒烟；
+   - **build-cli** / **build-portable-full**：复用 `verified-ffmpeg`，`HLS_BUNDLE_FFMPEG=1`，跑 CLI `--help`、
+     GUI 弹窗脱敏冒烟（`tools/smoke_gui_error_redaction.py`，无显示环境直接驱动 `__error__` 分支断言弹窗脱敏）与 GUI 启动冒烟；
    - **build-portable-slim**：只依赖 `test`，不下载 FFmpeg，`HLS_BUNDLE_FFMPEG=0`，构建后断言产物里不含 `_internal/ffmpeg`；
    - 各自 `Compress-Archive` 压 zip，上传 artifact `release-*`；
 3. **release**（仅 tag 触发，依赖三个构建 job）：合并 artifact → 校验恰好 3 个 zip 且解压非空 → 生成 `SHA256SUMS.txt` → `softprops/action-gh-release` 用 tag 名创建 release（附三个 zip + 校验清单，自动生成 release notes）。
@@ -93,7 +94,7 @@ Select-String SHA256SUMS.txt -Pattern "hls-downloader-portable.zip"
 | **工作流墙钟** | 本次 run 的 `创建 → 完成` 总时长，含 runner 排队 | 用户实际等待 |
 | **累计 Job 时间** | 所有 job 时长相加（并行部分被重复计数） | 评估 CI 资源消耗，不代表等待 |
 
-### v1.12.0 → v1.12.1
+### v1.12.0 → v1.12.1（结构变化）
 
 | 指标 | v1.12.0（run 46171255502） | v1.12.1（run 46174998002） | 变化 |
 |------|------|------|------|
@@ -105,9 +106,26 @@ Select-String SHA256SUMS.txt -Pattern "hls-downloader-portable.zip"
 | 发布校验 | 27 s | 29 s | — |
 | Release 资产 | 5 项 / 333.1 MB | 4 项 / 234.3 MB | −98.8 MB（−29.6%） |
 
+> v1.12.0 为四路构建结构，与三路时代不同构，只作历史参照，不入下面的汇总统计。
+
+### 三路时代基线（N=5，2026-11-29 采样）
+
+样本：v1.12.1（46174998002）、v1.12.2（49145886466）、v1.12.3（49149519026）、dispatch（49149624775）、dispatch（49150036507）。
+
+| Job | 样本（s） | 中位数 | P90 |
+|-----|-----------|--------|-----|
+| Test (pytest) | 28 / 30 / 30 / 32 / 35 | 30 s | 32 s |
+| Prepare verified FFmpeg | 14 / 15 / 17 / 17 / 26 | 17 s | 17 s |
+| Build CLI | 66 / 71 / 75 / 76 / 76 | 75 s | 76 s |
+| Build Portable | 61 / 73 / 93 / 95 / 97 | 93 s | 95 s |
+| Build Portable Slim | 52 / 68 / 70 / 80 / 80 | 70 s | 80 s |
+| Release (tag only) | 28 / 29 / 32 | 29 s | 32 s |
+
+关键路径估算（并行段取 max 后串行相加）：中位数 **155 s**，区间 104–160 s。判断优化是否生效以这个中位数为基线，不要拿单次比较。
+
 ### 波动与采样
 
-构建 job 时长受 runner 磁盘/杀软影响明显：同一份代码的 Portable 构建在三份样本里分别是 73 s / 93 s / 95 s，Slim 是 86 s / 79 s / 80 s。因此**单次数据不要当结论**，N=3 的中位数约 158 s（含 release）。
+构建 job 时长受 runner 磁盘/杀软影响明显：同一份代码的 Portable 构建在五份样本里 61–97 s，Slim 是 52–80 s。**单次数据不要当结论**；Sample 里的 dispatch run 不发 release（Release job 0 s），与 tag run 混算时注意 Release 段只有 3 个有效样本。
 
 采样方法（不发 release）：
 
@@ -116,7 +134,7 @@ gh workflow run release.yml --ref main
 gh run view <run-id> --json jobs   # 取每个 job 的 startedAt / completedAt
 ```
 
-建议攒 5 次取中位数与 P90 再判断优化是否生效；只看单次容易把 runner 抖动当成回归。
+判断优化是否生效的标准流程：攒 5 次取中位数与 P90；P90 与中位数差值大（如 Portable 的 93 vs 95 vs 61）说明抖动主导，需要更多样本。
 
 ---
 
