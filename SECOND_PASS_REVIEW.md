@@ -155,5 +155,25 @@
   - `build_cli.spec` 与 `build_portable.spec` 均 exit 0；产物含 `_internal/ffmpeg/bin/ffmpeg.exe`、`_internal/ffmpeg/bin/ffprobe.exe` 与 `_internal/Cryptodome/Cipher`；portable 目录为 `_internal/`（约 496 MB）+ `hls_download_gui.exe` + `hls_download.exe`；
   - `tools/smoke_gui_error_redaction.py` 对完整版 portable 输出 `OK: messagebox payload redacted (...); dist exe ran (hls_download_gui.exe)`；`hls_download.exe --help` 正常；
   - 完整版 `hls_download.exe` 在 `PATH=C:\Windows\System32;C:\Windows`（无 ffmpeg）下实跑本地 AES-128 HLS（带 token）：exit 0、日志有 `[hlsnative] Total fragments: 1` 与 `[FixupM3u8]`（内置 ffmpeg 生效）、输出 `index [index].mp4`、无 token、无回退提示（内置 pycryptodomex 生效）。
-- 代码地图：146 处既有行号引用按 `ccfa8e4` 与新工作区 diff 重映射，新增常量/函数行并更新说明；共 150 处引用通过行界校验，53 个符号行范围与 AST 一致、0 失配。
+- 代码地图：146 处既有脚本行号引用按 `ccfa8e4` 与新工作区 diff 重映射，新增常量/函数行并更新说明；脚本行号引用共 150 处（全文 170 处引用）通过行界校验，54 个符号行范围与 AST 一致、0 失配。
 - `.venv_build` 仅用于本地构建验证，未改动 `requirements.txt` / `requirements-build.txt` / spec / CI 配置。
+
+---
+
+## 第六轮复查修复（v1.12.6 之后，随 v1.12.7 发布）
+
+对 `ccfa8e4..173b34e`（v1.12.6 三个提交）做复查，无 P0–P2，4 项 P3 全部修复：
+
+| # | 问题 | 修复 |
+|---|------|------|
+| 1 | `_fallback_error_hint()` 不幂等：后缀不含 `ffmpeg exited with code`，同一文本被多层调用会叠加后缀 | 抽出 `FALLBACK_ERROR_SUFFIX` 常量；函数在 `text.endswith(FALLBACK_ERROR_SUFFIX)` 时原样返回，docstring 注明可重复调用 |
+| 2 | `_harden_external_fallback()` 见到任意已有 `-loglevel`（如 `-loglevel error`）就不再注入 `quiet`，但新提示文案宣称「输出已静默」 | 无论原值如何，一律移除已有 `-loglevel <级别>` / `-loglevel=<级别>`（含末尾悬空选项），统一前置 `-loglevel quiet`，其余参数保持原序；重复调用结果不变 |
+| 3 | 组合路径 / 真值路径单测缺口；测试文件末尾缺换行 | 新增 7 条单测：`-loglevel` 覆盖与幂等、`_fallback_error_hint` 幂等、CLI 单条失败 stderr 含提示与后缀、有 Cryptodome 时 CLI 不打提示且不改参数、`_run_batch` 失败日志带后缀、`_interactive_download` 失败打印带后缀、有 Cryptodome 时 GUI 不打提示；补文件末尾换行 |
+| 4 | 审查记录数字漂移（写 53 个符号行、未说明 150 为脚本引用） | 上一节数字改为「脚本行号引用共 150 处（全文 170 处引用）」「54 个符号行」；代码地图行号按本次改动重映射（脚本引用 152 处、全文 172 处）并补 `FALLBACK_ERROR_SUFFIX` 行与 `_harden_external_fallback`/`_fallback_error_hint` 说明 |
+
+### 验证
+
+- `pytest -q`（`D:\dev\python`，无 pycryptodomex）：99 passed / 1 skipped（v1.12.6 为 92 / 1，净增 7）。
+- `python -m py_compile hls_download.py gui.py tests/test_hls_download.py`：通过。
+- 代码地图：54 个符号行与 AST 全部一致（含类行）、172 处引用 0 越界；`FFMPEG_FALLBACK_HINT`（66-71）与 `FALLBACK_ERROR_SUFFIX`（72-76）行范围人工核对；`_harden_external_fallback`（140-167）、`_fallback_error_hint`（170-181）与 AST 一致。
+- 改动仅 `hls_download.py`（+23/−6 行）、`tests/test_hls_download.py`（+114/−1，含 7 条新测试与末尾换行）、文档与 `version_info.txt`；`gui.py`、spec、依赖锁、workflow 未改。
