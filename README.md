@@ -117,7 +117,7 @@ $env:HLS_BUNDLE_FFMPEG = "0"
 pyinstaller --noconfirm --workpath build/pyi-portable-slim --distpath dist/slim build_portable.spec
 ```
 
-> ℹ️ **yt-dlp 版本来源**：本地构建打包你环境里已安装的 yt-dlp——可以是系统装的，也可以是脚本同目录/上级的 `ytdlp_lib/`（nightly 构建，如 `2026.09.27.232945`）；**GitHub Actions 自动发布**（打 tag `v*` 触发）固定安装 `requirements-build.txt` 里的稳定版（`yt-dlp==2026.11.23`）。这是刻意取舍：CI 用可复现的稳定版，本地可用较新的 nightly。
+> ℹ️ **yt-dlp 版本来源**：本地构建打包你环境里已安装的 yt-dlp——可以是系统装的，也可以是脚本同目录/上级的 `ytdlp_lib/`（nightly 构建，如 `2026.09.27.232945`）；**GitHub Actions 自动发布**（打 tag `v*` 触发）固定安装 `requirements-build.txt` 里的稳定版（`yt-dlp==2026.11.23`）。这是刻意取舍：CI 用可复现的稳定版，本地可用较新的 nightly。`requirements-build.txt` 同时固定 `pycryptodomex`：AES-128 流由 yt-dlp 原生解密（`hlsnative`），不再把整条流交给 ffmpeg 子进程——子进程的 stderr 不经过日志脱敏，会把带 token 的 URL 原样打到控制台，也拿不到分片进度/取消。
 
 产物（**只认 `--distpath` 下的，别点 `build\` 里的**）：
 - `dist\hls_download\hls_download.exe` — CLI 独立版
@@ -154,7 +154,7 @@ hls-downloader/
 ├── build_cli.spec       # PyInstaller 打包 CLI 独立包（onedir）
 ├── build_gui.spec       # PyInstaller 打包 GUI 独立包（onedir）
 ├── build_portable.spec  # PyInstaller 打包 CLI + GUI 共享运行时组合包
-├── requirements-build.txt # 锁定的构建依赖（PyInstaller / yt-dlp / pytest）
+├── requirements-build.txt # 锁定的构建依赖（PyInstaller / yt-dlp / pycryptodomex / pytest）
 ├── BUILDING.md          # 本地构建与 CI 发布说明
 ├── SECOND_PASS_REVIEW.md # 第二轮审查与实施记录
 ├── doc/                 # 文档目录

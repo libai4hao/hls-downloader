@@ -19,7 +19,7 @@
 
 - 有仓库 push 权限（`git@github.com:libai4hao/hls-downloader.git`）。
 - 本地 `main` 分支已与 `origin/main` 同步，工作区干净。
-- 触发规则：**只有 push tag（`v*`）才会发 release**；手动 `Run workflow`（workflow_dispatch）只构建 + 上传 artifact，不发 release。
+- 触发规则：**只有 push tag（`v*`）才会发 release**；手动 `Run workflow`（workflow_dispatch）只构建 + 上传 artifact，不发 release。另：推送 `main` 或提 PR 会触发 `.github/workflows/test.yml`（只跑 pytest，不打包不发布），先把回归拦在打 tag 之前。
 
 ## 1. 确定版本号
 
@@ -74,6 +74,7 @@ git push origin main --tags
 - 打开仓库 **Actions** 页，确认 `test` / `prepare-ffmpeg` / 三个 build job / `release` 全绿（无 Node 20 弃用 warning）。
 - 打开 **Releases** 页，确认新 tag 对应 release 已出现，附 3 个 zip + `SHA256SUMS.txt`。
 - 下载 `hls-downloader-portable.zip`，解压后双击 `hls_download_gui.exe`：图标正常、启动秒开、进度条走动；同目录 `hls_download.exe --help` 正常。
+- 用解压出来的 `hls_download.exe` 实跑一条带 `?token=...` 的 AES-128 m3u8：控制台输出里的 URL 应显示为 `token=REDACTED`（stdout/stderr 都不出现原文），日志出现 `[hlsnative] Total fragments`（说明 `pycryptodomex` 已打进包、原生解密生效，没有回退 ffmpeg 子进程）；若看到 `The stream has AES-128 encryption and pycryptodomex is not available` 则说明依赖没进包，需检查构建日志。
 - 下载 `hls-downloader-portable-slim.zip`，在装好 ffmpeg（PATH 或 `FFMPEG_LOCATION`）的机器上跑一次 `hls_download.exe <m3u8地址>`，确认能下载；在没装 ffmpeg 的机器上确认报错文案提示三种解决办法。
 - 抽查校验清单：
 

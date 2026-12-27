@@ -9,6 +9,8 @@ python -m pip install -r requirements-build.txt
 python -m pytest -q
 ```
 
+其中 `pycryptodomex` 用于 yt-dlp 原生解密 AES-128 HLS（`hlsnative` + 本地 `FixupM3u8`）：缺它时 yt-dlp 会把带加密的流交给 ffmpeg 子进程下载，子进程 stderr 绕过 logger 脱敏（会把带 token 的 URL 原样打到控制台），且没有分片级进度/取消。修改该依赖后用 `gh run view` 检查 release 构建日志里没有 `Hidden import "Cryptodome" not found` 一类告警，并在发布包里实跑一条 AES-128 流确认日志出现 `[hlsnative] Total fragments`。
+
 ## 本地构建
 
 先准备 yt-dlp（由 requirements-build.txt 安装）和 FFmpeg essentials，确保目录结构为 `ffmpeg-*/bin/ffmpeg.exe` 与 `ffmpeg-*/bin/ffprobe.exe`。
@@ -51,7 +53,8 @@ pyinstaller --noconfirm --workpath build/pyi-portable-slim --distpath dist/slim 
 
 ## GitHub Actions
 
-Release workflow 的关键路径：`test` 与 `prepare-ffmpeg` **并行** → `build-cli` / `build-portable-full` / `build-portable-slim` 三路并行 → `release`。
+- `.github/workflows/test.yml`：推送 `main` 或提 PR 时只跑 `test`（pytest，不打包不发布），把回归拦在打 tag 之前；与 release workflow 里的 `test` job 用同一套依赖锁文件和 action 版本。
+- `.github/workflows/release.yml`（仅 tag `v*` / 手动 dispatch）关键路径：`test` 与 `prepare-ffmpeg` **并行** → `build-cli` / `build-portable-full` / `build-portable-slim` 三路并行 → `release`。
 
 - FFmpeg 下载后先校验 SHA256，再通过短期 artifact `verified-ffmpeg` 供两个完整包构建复用；`build-portable-slim` 只依赖 `test`，不等 FFmpeg。
 - 发布前检查 CLI `--help`、GUI 启动、Slim 包不含 `_internal/ffmpeg`，并校验恰好 3 个 zip 非空、生成 `SHA256SUMS.txt`。

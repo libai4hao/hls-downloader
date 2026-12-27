@@ -70,3 +70,38 @@
 
 - 队列满且全是关键事件时，`critical=True` 的消息会挤掉最旧一条关键事件（保底不丢本次）；普通消息直接放弃插入。容量 5000 + 每 100ms 消费 300 条的配置下，「全是关键事件且持续拥塞」需单条下载内数百个未消费错误同时发生，实际不可达。
 - ~~`_set_progress` 分片乱序完成时进度条回跳~~：已修复——改为「已见分片号集合」计数 / `fragment_count`，乱序下单调不回跳（v1.12.2 后追加，含 3 个单测）。
+
+---
+
+## 第四轮审查修复（v1.12.3 之后，随 v1.12.4 发布）
+
+对 v1.12.3 之后代码做第四轮审查（含本地生成 AES-128 HLS 端到端实跑，以及 CLI 失败 / EOF / BOM 子进程探针），修复如下。
+
+| # | 问题 | 修复 |
+|---|------|------|
+| 1 | **GUI 连续单条下载进度失真**：`_seen_fragments` 只在批量分支逐条 `_reset`，单条分支与 `_start()` 都不重置；实测第一次单条下载 200 分片跑完后，第二次 40 分片的下载第一帧即 `min(200,40)/40 = 100%`，进度条不再变化 | `_start()` 每次任务开始 `_set_progress({"_reset": True})`；单行输入也按「URL [文件名]」解析（文件名输入框优先于行内文件名） |
+| 2 | **CLI 脱敏未覆盖 yt-dlp 自身输出**：CLI 未传 `logger`，yt-dlp 默认 screen logger 把 `[generic] Extracting URL: ...?token=SECRET123&sig=XYZ` 原样打到 stdout（单条与批量都有） | 新增 `_CliLogger` 挂到 `ydl_opts["logger"]`：debug/info/warning/error 一律先 `_redact_sensitive_text` + 去 ANSI 再输出；进度行限频 1s 整行输出（100% 必打），恢复原生 `\r` 进度条之外的等价观感 |
+| 3 | **userinfo / fragment 未脱敏**：`https://user:pass@host/...`、代理口令（`http://alice:s3cret@127.0.0.1:7890`）、`#access_token=` 原样输出 | `_redact_sensitive_text` 重建 netloc（`REDACTED@host`）、fragment 走同一套敏感键过滤；`_redact_url`（历史/失败清单）同样遮 userinfo |
+| 4 | **AES-128 HLS 被交给 ffmpeg 子进程，stderr 绕过 logger**：构建依赖没有 pycryptodomex，yt-dlp 对加密流回退 `FFmpegFD`，ffmpeg 自己把 `Input #0, hls, from 'http://...?token=...'` 打到 stderr（实测）；且 FFmpegFD 不产分片进度 → GUI 进度条不动、「停止」只在整条结束后生效 | `requirements-build.txt` 增加 `pycryptodomex==3.24.2`；实测挂上后走 `[hlsnative]` + `[FixupM3u8]` 原生解密，stdout/stderr 均无 token，分片进度与取消恢复生效 |
+| 5 | **CLI 单条失败裸抛 traceback / 交互 EOF traceback**：`raise err` 打印 yt-dlp 内部栈；stdin 关闭时 `EOFError` 冒泡 | 打印 `错误：下载失败：<脱敏>` 后 `exit 1`（与批量一致、无 traceback）；交互模式 `input()` 捕获 `EOFError/KeyboardInterrupt` 优雅退出 |
+| 6 | **UTF-8 BOM 静默失效**：带 BOM 的 `config.json` 整份被忽略（`json.load` 抛 BOM 异常被 `except ValueError` 吞掉）；cookies JSON 判错格式；批量文件首条 URL 带 `\ufeff` | `_load_config` / `_is_json_cookie_file` / `_convert_json_cookies` / `_read_batch_file` 统一改 `utf-8-sig` |
+| 7 | **无 `socket_timeout`；重试次数隐性相乘**：默认 `None` 可无限阻塞（停止/关窗都失效）；`extractor_retries` 默认 3 与 `--retries` 相乘 | `SOCKET_TIMEOUT=20`、`FRAGMENT_RETRIES=3`、`extractor_retries=0`、`retries=0`（CLI 与 GUI 同步） |
+| 8 | **健壮性小项**：`mkdtemp` 在 `try` 之外（失败不计历史、裸抛）；config 的 `cookies` 相对路径按 CWD 而非 `DATA_DIR`；`-o` 中的 `%(title)s` 被 yt-dlp 当模板展开；兜底扫描把 `.json`/`.m3u8`/`.mpd` 当成品；历史行 title/id 的换行/ANSI 注入 | 逐项修复（见代码与新增单测） |
+| 9 | **CI 只在 tag/dispatch 跑测试** | 新增 `.github/workflows/test.yml`：push `main` / PR 触发 pytest（actions 仍为 Node24 版 `@v7`） |
+
+### 验证
+
+- `pytest -q`：72 passed / 1 skipped（原 53/1，净增 19：BOM 2 例、脱敏/userinfo/fragment 2 例、`_CliLogger` 2 例、历史行清洗 1 例、媒体后缀过滤 2 例、`%` 转义 1 例、mkdtemp 失败记历史 1 例、main ydl_opts 断言 1 例、单条失败 exit 1 1 例、config cookies 解析 1 例、交互 EOF 1 例、GUI 重置/单行解析 2 例、`_poll_queue` 异常重排 1 例、GUI ydl_opts 1 例）。
+- 子进程实跑（本地回环静态服务 + ffmpeg 生成 AES-128 HLS，URL 带 `?token=SECRET123&sig=XYZ`）：
+  - 单条成功：exit 0、输出为 `ftyp` mp4；stdout 仅 `token=REDACTED&sig=REDACTED`；装上 pycryptodomex 后 stderr 为空，日志出现 `[hlsnative] Total fragments` 与 `[FixupM3u8]`；
+  - 单条 404：exit 1、无 Traceback、stdout/stderr 均无 token；
+  - 批量 404：exit 1、stdout 全脱敏、失败清单记 `...?<redacted>`；
+  - stdin 关闭进入交互模式：exit 0、输出「已退出。」、无 EOFError；
+  - `-o "50%(title)s 100%"` → 落盘 `50%(title)s 100%.mp4`。
+- `py_compile` 通过；`.github/workflows/test.yml` YAML 结构检查通过。
+
+### 有意保留 / 已知残留（本轮）
+
+- 若运行环境缺少 `Cryptodome`（例如不经 requirements-build.txt、直接拿源码在没装 pycryptodomex 的 Python 下跑），yt-dlp 仍会把加密流交给 ffmpeg 子进程，子进程 stderr 不经 logger、会原样打印带 token 的 URL——这是 yt-dlp 上游 `FFmpegFD` 直通 stderr 的行为；发布产物通过 requirements-build.txt 固定安装 pycryptodomex 规避，源码运行建议 `pip install -r requirements-build.txt`。
+- `tools/smoke_gui_error_redaction.py` 仍从仓库源码 import gui（只验证产物 exe 存在 + 单测同款断言），本轮未改 CI 冒烟结构。
+- `build_gui.spec` 仍无 CI 覆盖、三份 spec 共享逻辑仍为复制粘贴；`_redact_url(detail)` 遇到含 `?` 的错误文本会把其后截断（方向安全，不泄露）。
