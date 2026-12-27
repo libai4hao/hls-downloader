@@ -40,6 +40,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -57,6 +58,10 @@ DEFAULT_FAILED_FILE = os.path.join(DATA_DIR, "failed_downloads.txt")
 DEFAULT_RETRIES = 3
 MAX_RETRIES = 10
 MAX_HISTORY_DETAIL = 200
+# 单次网络读超时（秒）：不设的话半开连接/对端不响应会无限阻塞，取消和重试都无从触发
+SOCKET_TIMEOUT = 20
+# 单个分片失败时的原地重试次数（避免一片失败就整个任务从头再下）
+FRAGMENT_RETRIES = 3
 
 
 class DownloadCancelled(Exception):
@@ -68,6 +73,8 @@ _VIDEO_EXTS = (
     ".mp4", ".mkv", ".ts", ".mov", ".flv", ".webm", ".avi",
     ".mp3", ".m4a", ".aac", ".wav", ".m3u8",
 )
+# staging 兜底扫描只认真正的成品媒体容器：.m3u8/.json 是清单/元数据，不是成品
+_FINAL_MEDIA_EXTS = tuple(e for e in _VIDEO_EXTS if e != ".m3u8")
 
 
 def _find_ffmpeg_dir():
@@ -109,11 +116,15 @@ def _setup_ytdlp():
 
 
 def _load_config():
-    """读取同目录 config.json（可选）。读不到或损坏时返回空字典。"""
+    """读取同目录 config.json（可选）。读不到或损坏时返回空字典。
+
+    用 utf-8-sig：Windows 记事本保存的「UTF-8 带 BOM」文件若按 utf-8 读会直接报
+    Unexpected UTF-8 BOM，导致整份配置被静默忽略。
+    """
     if not os.path.isfile(CONFIG_FILE):
         return {}
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError) as e:
@@ -151,11 +162,26 @@ def _ensure_console_utf8():
 
 
 def _redact_sensitive_text(text):
-    """脱敏日志文本中的 URL 凭据参数，避免签名链接/令牌进入 GUI 日志。"""
+    """脱敏日志文本中的 URL 凭据：查询串/fragment 敏感键、以及 userinfo（user:pass@）。
+
+    避免签名链接、令牌、代理口令进入 GUI 日志、CLI 输出或错误弹窗。
+    """
     sensitive = {"token", "access_token", "refresh_token", "auth", "authorization",
                  "signature", "sig", "key", "apikey", "api_key", "password", "passwd"}
     # IGNORECASE：yt-dlp 会原样回显用户输入的大写 scheme URL（HTTP://...）
     url_pattern = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+    def is_sensitive(key):
+        normalized = key.lower().replace("-", "_")
+        return (normalized in sensitive or "token" in normalized or
+                "signature" in normalized or "authorization" in normalized or
+                "credential" in normalized)
+
+    def redact_pairs(value):
+        pairs = parse_qsl(value, keep_blank_values=True)
+        if not pairs:
+            return value
+        return urlencode([(k, "REDACTED" if is_sensitive(k) else v) for k, v in pairs])
 
     def replace(match):
         raw = match.group(0)
@@ -165,20 +191,64 @@ def _redact_sensitive_text(text):
             raw = raw[:-1]
         try:
             parts = urlsplit(raw)
-            pairs = parse_qsl(parts.query, keep_blank_values=True)
-            if not pairs:
+            netloc = parts.netloc
+            if "@" in netloc:
+                # 代理/直链里的 user:pass@ 凭据整体替换，只留主机端口
+                netloc = "REDACTED@" + netloc.rsplit("@", 1)[1]
+            query = redact_pairs(parts.query)
+            fragment = redact_pairs(parts.fragment) if "=" in parts.fragment else parts.fragment
+            if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
                 return raw + suffix
-            def is_sensitive(key):
-                normalized = key.lower().replace("-", "_")
-                return (normalized in sensitive or "token" in normalized or
-                        "signature" in normalized or "authorization" in normalized or
-                        "credential" in normalized)
-            query = urlencode([(k, "REDACTED" if is_sensitive(k) else v) for k, v in pairs])
-            return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment)) + suffix
+            return urlunsplit((parts.scheme, netloc, parts.path, query, fragment)) + suffix
         except ValueError:
             return "[URL REDACTED]" + suffix
 
     return url_pattern.sub(replace, str(text))
+
+
+class _CliLogger:
+    """CLI 下接管 yt-dlp 的全部输出：先脱敏再打印，进度行限频刷新。
+
+    yt-dlp 检测到 params['logger'] 后会把 to_screen/warning/error 都改走这里，
+    这样它自己回显的 URL（如 [generic] Extracting URL: ...?token=...）也会被脱敏；
+    原先进度条是 \\r 原地刷新，这里改成限频的整行输出（默认 1 秒一条，100% 必打）。
+    """
+
+    _PROGRESS_PREFIX = "[download]"
+
+    def __init__(self, stream=None, err_stream=None, progress_interval=1.0):
+        self._stream = stream if stream is not None else sys.stdout
+        self._err_stream = err_stream if err_stream is not None else sys.stderr
+        self._progress_interval = progress_interval
+        self._last_progress = 0.0
+
+    def _write(self, stream, msg):
+        try:
+            stream.write(_redact_sensitive_text(_strip_ansi(str(msg))) + "\n")
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    @classmethod
+    def _is_progress(cls, msg):
+        return msg.startswith(cls._PROGRESS_PREFIX) and "% of" in msg
+
+    def debug(self, msg):
+        if self._is_progress(msg) and "100%" not in msg:
+            now = time.monotonic()
+            if now - self._last_progress < self._progress_interval:
+                return
+            self._last_progress = now
+        self._write(self._stream, msg)
+
+    def info(self, msg):
+        self._write(self._stream, msg)
+
+    def warning(self, msg):
+        self._write(self._err_stream, msg)
+
+    def error(self, msg):
+        self._write(self._err_stream, msg)
 
 
 def _sanitize_filename(name):
@@ -215,14 +285,14 @@ def _as_bool(value, default=True):
 
 
 def _looks_like_media_file(name):
-    """按扩展名判断 staging 里的文件是不是成品（排除 .part/.ytdl 等下载残片）。"""
-    return name.lower().endswith(_VIDEO_EXTS) or name.lower().endswith((".mpd", ".json"))
+    """按扩展名判断 staging 里的文件是不是成品（排除 .part/.ytdl 残片与 .json/.m3u8 清单）。"""
+    return name.lower().endswith(_FINAL_MEDIA_EXTS)
 
 
 def _is_json_cookie_file(path):
-    """判断 --cookies 指向的文件是否为 Cookie-Editor 导出的 JSON 格式。"""
+    """判断 --cookies 指向的文件是否为 Cookie-Editor 导出的 JSON 格式（容忍 UTF-8 BOM）。"""
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         return isinstance(data, (dict, list))
     except (OSError, ValueError):
@@ -234,7 +304,7 @@ def _convert_json_cookies(src):
 
     转换失败（非预期结构）返回 None。
     """
-    with open(src, "r", encoding="utf-8") as f:
+    with open(src, "r", encoding="utf-8-sig") as f:
         data = json.load(f)
     cookies = data.get("cookies") if isinstance(data, dict) else data
     if not isinstance(cookies, list):
@@ -342,10 +412,10 @@ def _move_to_final(src, out_dir, overwrite):
 def _read_batch_file(path):
     """读批量下载文件：每行 "URL [文件名]"，# 注释行与空行忽略。
 
-    返回 [(url, 文件名或 None), ...]。
+    返回 [(url, 文件名或 None), ...]。用 utf-8-sig 容忍记事本保存的 BOM。
     """
     items = []
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#"):
@@ -401,22 +471,28 @@ def _retry_pending(download_one, pending, retries, stop_evt=None):
 
 
 def _redact_url(url):
-    """去掉签名查询串，避免把一次性 token 写进历史/失败清单。"""
+    """去掉签名查询串与 URL 内嵌 userinfo，避免 token/口令写进历史/失败清单。"""
     if not url:
         return url
-    return re.sub(r"\?.*$", "?<redacted>", url)
+    redacted = re.sub(r"\?.*$", "?<redacted>", str(url))
+    return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@", r"\1<redacted>@", redacted)
+
+
+def _clean_history_field(value):
+    """历史行字段清洗：去 ANSI、把换行压成空格，保证一条历史只占一行。"""
+    return _strip_ansi(str(value)).replace("\r", " ").replace("\n", " ")
 
 
 def _format_history_line(entry):
     """把一条历史记录格式化成一行可读文本（log 格式）。"""
     status = entry.get("status", "?")
-    title = entry.get("title") or "-"
-    vid = entry.get("id") or "-"
+    title = _clean_history_field(entry.get("title") or "-")
+    vid = _clean_history_field(entry.get("id") or "-")
     url = _redact_url(entry.get("url", ""))
     time = entry.get("time", "")
     # 成功时标文件，失败时标错误
     detail = entry.get("filepath") or entry.get("error") or entry.get("out_dir", "")
-    detail = _strip_ansi(str(detail)).replace("\n", " ").replace("\r", " ")
+    detail = _clean_history_field(detail)
     detail = _redact_url(detail)
     if len(detail) > MAX_HISTORY_DETAIL:
         detail = detail[:MAX_HISTORY_DETAIL] + "…"
@@ -496,15 +572,18 @@ def _download_one(url, ydl_opts, out_dir, history_enabled, history_file, overwri
     _raise_if_stopped(stop_evt)
     import yt_dlp  # 已由 main() 先调用 _setup_ytdlp() 保证可导入
 
-    # 下载到同盘 staging 目录，保证 move 原子、不会留下半成品
-    staging_dir = tempfile.mkdtemp(dir=out_dir, prefix=".hls_staging_")
     error = None
+    staging_dir = None
     try:
+        # 下载到同盘 staging 目录，保证 move 原子、不会留下半成品。
+        # 放在 try 内：out_dir 不可写时也按普通失败记历史/可重试，而不是裸抛异常。
+        staging_dir = tempfile.mkdtemp(dir=out_dir, prefix=".hls_staging_")
         opts = dict(ydl_opts)
         if want_name:
             # 只取文件名，防止 -o 里的绝对路径/上级目录逃出 staging
             final_name = _ensure_ext(want_name)
-            opts["outtmpl"] = os.path.join(staging_dir, final_name)
+            # 用户文件名里的 % 不是 yt-dlp 模板：转义成 %% 防止 %(title)s 之类被展开
+            opts["outtmpl"] = os.path.join(staging_dir, final_name.replace("%", "%%"))
             # 用户指定了扩展名时，让 ffmpeg 转封装成对应容器
             ext = os.path.splitext(final_name)[1].lstrip(".")
             if ext:
@@ -562,7 +641,8 @@ def _download_one(url, ydl_opts, out_dir, history_enabled, history_file, overwri
     finally:
         if history_enabled:
             _append_history(history_file, entry)
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     return entry, error
 
@@ -648,11 +728,18 @@ def _interactive_download(ydl_opts, out_dir, history_enabled, history_file, retr
     print("输入视频链接开始下载；直接回车退出。")
     print("=" * 60)
     while True:
-        url = input("\n视频链接 > ").strip()
+        try:
+            url = input("\n视频链接 > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n已退出。")
+            return
         if not url:
             print("已退出。")
             return
-        name = input("文件名（回车自动命名）> ").strip() or None
+        try:
+            name = input("文件名（回车自动命名）> ").strip() or None
+        except EOFError:
+            name = None  # 输入被重定向/关闭：按自动命名继续，下一轮读取自然退出
         err = _run_single(url, name, ydl_opts, out_dir, history_enabled,
                           history_file, False, retries)
         if err is not None:
@@ -676,7 +763,8 @@ def main():
         sys.exit("错误：找不到 ffmpeg。请安装 ffmpeg 并加入 PATH，或设置环境变量 FFMPEG_LOCATION 指向其 bin 目录；或改用完整版（内置 ffmpeg）。")
 
     # 命令行参数 > config.json > 内置默认值
-    cookies = args.cookies or config.get("cookies")
+    # 命令行给的相对路径按调用者 CWD 解析（命令行惯例）；config 里的相对路径按 DATA_DIR 解析
+    cookies = args.cookies or _resolve_path(config.get("cookies"), None)
     browser = args.browser or config.get("browser")
     if cookies and browser:
         sys.exit("错误：cookies 与 browser 不能同时使用（命令行与 config.json 中只能二选一）。")
@@ -724,9 +812,15 @@ def main():
             "merge_output_format": "mp4",
             "noplaylist": True,
             "concurrent_fragment_downloads": 16,
-            # 外层 _run_single/_run_batch 已实现重试，关闭 yt-dlp 内层重试避免次数相乘
+            # 单次网络读超时，避免半开连接把下载/停止/重试全部卡死
+            "socket_timeout": SOCKET_TIMEOUT,
+            # 外层 _run_single/_run_batch 已实现重试：整文件重试留 0 避免次数相乘，
+            # 分片级只留少量原地重试（一片抖动不必整个任务从头再下）
             "retries": 0,
-            "fragment_retries": 0,
+            "fragment_retries": FRAGMENT_RETRIES,
+            "extractor_retries": 0,
+            # 接管 yt-dlp 自身输出：统一脱敏（token/userinfo）后再打印
+            "logger": _CliLogger(),
         }
 
         # 登录态
@@ -769,7 +863,9 @@ def main():
             err = _run_single(args.url, args.output, ydl_opts, out_dir,
                               history_enabled, history_file, args.overwrite, retries)
             if err is not None:
-                raise err
+                # 不裸抛异常：避免把 yt-dlp 内部栈和可能未脱敏的报错原文打到 stderr
+                print(f"错误：下载失败：{_redact_sensitive_text(err)}", file=sys.stderr)
+                sys.exit(1)
     finally:
         if tmp_cookie and os.path.isfile(tmp_cookie):
             try:

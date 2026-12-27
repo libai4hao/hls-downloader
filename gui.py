@@ -165,31 +165,36 @@ class App:
 
     def _poll_queue(self):
         """主线程统一消费队列：str=日志，__status__=状态栏，__progress__=进度，__error__=弹框。"""
+        keep_polling = True
         try:
-            # 每轮最多处理 300 条，避免高频日志长期占用 Tk 主线程。
-            for _ in range(300):
-                item = self.q.get_nowait()
-                if isinstance(item, tuple):
-                    kind, payload = item
-                    if kind == "__status__":
-                        self.status_var.set(payload)
-                    elif kind == "__progress__":
-                        self._set_progress(payload)
-                    elif kind == "__error__":
-                        payload = h._redact_sensitive_text(payload)
-                        self._append_log(payload)
-                        self.status_var.set("❌ 失败")
-                        messagebox.showerror("错误", payload)
-                else:
-                    self._append_log(item)
-        except queue.Empty:
-            pass
-        if self._closing and self.worker:
-            if not self.worker.is_alive():
-                # worker 已收尾（临时 cookie 等已清理），此时再销毁窗口
-                self.root.destroy()
-                return
-        self.root.after(100, self._poll_queue)
+            try:
+                # 每轮最多处理 300 条，避免高频日志长期占用 Tk 主线程。
+                for _ in range(300):
+                    item = self.q.get_nowait()
+                    if isinstance(item, tuple):
+                        kind, payload = item
+                        if kind == "__status__":
+                            self.status_var.set(payload)
+                        elif kind == "__progress__":
+                            self._set_progress(payload)
+                        elif kind == "__error__":
+                            payload = h._redact_sensitive_text(payload)
+                            self._append_log(payload)
+                            self.status_var.set("❌ 失败")
+                            messagebox.showerror("错误", payload)
+                    else:
+                        self._append_log(item)
+            except queue.Empty:
+                pass
+            if self._closing and self.worker:
+                if not self.worker.is_alive():
+                    # worker 已收尾（临时 cookie 等已清理），此时再销毁窗口
+                    self.root.destroy()
+                    keep_polling = False
+        finally:
+            # 单条消息处理异常（如 TclError）也要保底重排，否则界面从此不再刷新
+            if keep_polling:
+                self.root.after(100, self._poll_queue)
 
     def _set_progress(self, d):
         """根据 yt-dlp progress_hooks 的 dict 刷新进度条与状态栏。
@@ -280,7 +285,16 @@ class App:
         cookies = self.cookie_var.get().strip() or None
         proxy = self.proxy_var.get().strip() or None
         is_batch = len(lines) > 1
+        if not is_batch:
+            # 单行也按「URL [文件名]」解析：单条粘贴带文件名的行不再整行当 URL
+            parts = lines[0].split(None, 1)
+            line_name = parts[1].strip() if len(parts) > 1 else None
+            lines = [parts[0]]
+            name = name or line_name
         self.stop_evt.clear()
+        # 每次任务开始都把上一轮的进度/标题/已见分片集合清空：
+        # 单条下载没有批量那种逐条 _reset，不重置会导致第二次下载第一帧就显示 100%
+        self._set_progress({"_reset": True})
         self.worker = threading.Thread(
             target=self._download, args=(lines, out_dir, name, cookies, proxy, is_batch),
             daemon=False)
@@ -329,9 +343,12 @@ class App:
                 "merge_output_format": "mp4",
                 "noplaylist": True,
                 "concurrent_fragment_downloads": 16,
-                # 重试由外层 _run_single/_run_batch 控制，yt-dlp 内部不再叠加
+                # 单次网络读超时，避免半开连接把下载/停止/关闭窗口全部卡死
+                "socket_timeout": h.SOCKET_TIMEOUT,
+                # 重试由外层 _run_single/_run_batch 控制：整文件重试 0，分片级少量原地重试
                 "retries": 0,
-                "fragment_retries": 0,
+                "fragment_retries": h.FRAGMENT_RETRIES,
+                "extractor_retries": 0,
                 "logger": _build_logger(self._queue_put),
                 "progress_hooks": [lambda d: self._progress_hook(d, prefix)],
             }

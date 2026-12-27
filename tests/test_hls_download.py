@@ -2,11 +2,13 @@
 """hls_download 核心行为回归测试（TDD：先失败，再实现）。"""
 import argparse
 import builtins
+import io
 import json
 import os
 import queue
 import sys
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -874,3 +876,362 @@ def test_ensure_console_utf8_tolerates_none_and_plain_objects(monkeypatch):
     monkeypatch.setattr(h.sys, "stdout", None)
     monkeypatch.setattr(h.sys, "stderr", object())  # 没有 reconfigure
     h._ensure_console_utf8()  # 不应抛异常
+
+
+# --- 第四轮审查修复：BOM 容忍 / 脱敏补全 / CLI logger / 进度重置等 ---
+
+def _main_args(**over):
+    base = dict(
+        url="http://example.com/v.m3u8", out_dir=None, cookies=None, browser=None,
+        user_agent=None, referer=None, proxy=None, output=None, overwrite=False,
+        batch=None, retries=0, no_history=True, history_file=None,
+    )
+    base.update(over)
+    return argparse.Namespace(**base)
+
+
+def test_load_config_accepts_utf8_bom(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"retries": 5}), encoding="utf-8-sig")
+    monkeypatch.setattr(h, "CONFIG_FILE", str(cfg))
+    assert h._load_config() == {"retries": 5}
+
+
+def test_cookie_json_and_batch_file_accept_utf8_bom(tmp_path):
+    cj = tmp_path / "cookies.json"
+    cj.write_text(json.dumps([{"domain": "example.com", "name": "a", "value": "b"}]),
+                  encoding="utf-8-sig")
+    assert h._is_json_cookie_file(str(cj)) is True
+    tmp = h._convert_json_cookies(str(cj))
+    assert "example.com" in _read_tmp_cookie(tmp)
+    bf = tmp_path / "urls.txt"
+    bf.write_text("# 注释\nhttp://example.com/a.m3u8 名字\n", encoding="utf-8-sig")
+    assert h._read_batch_file(str(bf)) == [("http://example.com/a.m3u8", "名字")]
+
+
+def test_redact_sensitive_text_hides_userinfo_and_fragment():
+    value = h._redact_sensitive_text(
+        "proxy http://alice:s3cret@127.0.0.1:7890 failed "
+        "https://bob:pw@cdn.example.com/v.m3u8?token=T1#access_token=T2")
+    for secret in ("alice", "s3cret", "bob", "pw", "T1", "T2"):
+        assert secret not in value
+    assert "REDACTED@127.0.0.1:7890" in value
+    assert "REDACTED@cdn.example.com/v.m3u8?token=REDACTED#access_token=REDACTED" in value
+
+
+def test_redact_url_hides_userinfo_and_query():
+    value = h._redact_url("https://user:pass@cdn.example.com/v.m3u8?token=T")
+    assert value == "https://<redacted>@cdn.example.com/v.m3u8?<redacted>"
+
+
+def test_cli_logger_redacts_tokens_and_userinfo():
+    out, err = io.StringIO(), io.StringIO()
+    log = h._CliLogger(stream=out, err_stream=err)
+    log.debug("[generic] Extracting URL: https://u:p@example.com/v.m3u8?token=SECRET&sig=X")
+    log.warning("Unable to connect to proxy http://alice:s3cret@127.0.0.1:7890")
+    log.error("ERROR: HTTP 403 https://cdn.example.com/seg.ts?token=LEAK")
+    text = out.getvalue() + err.getvalue()
+    for secret in ("SECRET", "s3cret", "LEAK", "u:p@"):
+        assert secret not in text
+    assert "REDACTED@example.com" in out.getvalue()
+    assert "REDACTED@127.0.0.1:7890" in err.getvalue()
+    assert "token=REDACTED" in err.getvalue()
+
+
+def test_cli_logger_throttles_progress_but_keeps_final_line():
+    out = io.StringIO()
+    log = h._CliLogger(stream=out, err_stream=io.StringIO(), progress_interval=1.0)
+    log._last_progress = time.monotonic()
+    log.debug("[download]  10.0% of 1.00MiB at 1.00MiB/s ETA 00:09")  # 限频窗口内：丢弃
+    log._last_progress -= 2.0
+    log.debug("[download]  20.0% of 1.00MiB at 1.00MiB/s ETA 00:08")  # 过窗口：打印
+    log.debug("[download]  30.0% of 1.00MiB at 1.00MiB/s ETA 00:07")  # 窗口内：丢弃
+    log.debug("[download] 100% of 1.00MiB in 00:00:01 at 1.00MiB/s")  # 100% 必打
+    lines = [ln for ln in out.getvalue().splitlines() if ln.startswith("[download]")]
+    assert len(lines) == 2
+    assert "20.0%" in lines[0] and "100%" in lines[1]
+
+
+def test_format_history_line_flattens_title_and_id():
+    line = h._format_history_line({
+        "status": "success", "title": "evil\ntitle\x1b[31m", "id": "a\nb",
+        "url": "https://e.com/v?x=1", "filepath": "C:/a.mp4", "time": "t",
+    })
+    assert "\n" not in line and "\x1b" not in line
+    assert "evil title" in line and "(id=a b)" in line
+
+
+def test_looks_like_media_file_excludes_manifests_and_metadata():
+    assert h._looks_like_media_file("clip.mp4") is True
+    for name in ("clip.json", "index.m3u8", "manifest.mpd", "clip.mp4.part", "a.ytdl"):
+        assert h._looks_like_media_file(name) is False
+
+
+def test_download_one_fallback_scan_ignores_metadata_json_and_playlist(tmp_path, monkeypatch):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    captured = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            captured["outtmpl"] = opts["outtmpl"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            staging = os.path.dirname(captured["outtmpl"])
+            for name in ("clip [id].json", "index.m3u8", "clip [id].mp4"):
+                with open(os.path.join(staging, name), "wb") as f:
+                    f.write(b"x")
+            return {}
+
+    fake = types.ModuleType("yt_dlp")
+    fake.YoutubeDL = FakeYDL
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+    entry, err = h._download_one(
+        "http://example.com", {}, str(out_dir), False, str(tmp_path / "h.log"), False, None)
+    assert err is None
+    assert sorted(p.name for p in out_dir.iterdir()) == ["clip [id].mp4"]
+    assert os.path.basename(entry["filepath"]) == "clip [id].mp4"
+
+
+def test_download_one_escapes_percent_in_user_filename(tmp_path, monkeypatch):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    captured = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            captured["outtmpl"] = opts["outtmpl"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            # 模拟 yt-dlp 模板展开：%% -> %
+            path = captured["outtmpl"].replace("%%", "%")
+            with open(path, "wb") as f:
+                f.write(b"x")
+            return {"requested_downloads": [{"filepath": path}]}
+
+    fake = types.ModuleType("yt_dlp")
+    fake.YoutubeDL = FakeYDL
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+    entry, err = h._download_one(
+        "http://example.com", {}, str(out_dir), False, str(tmp_path / "h.log"), False,
+        "50%(title)s 100%")
+    assert err is None
+    assert "%%" in captured["outtmpl"]
+    assert os.path.basename(entry["filepath"]) == "50%(title)s 100%.mp4"
+
+
+def test_download_one_records_history_when_staging_dir_fails(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "yt_dlp", types.ModuleType("yt_dlp"))
+
+    def fail_mkdtemp(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(h.tempfile, "mkdtemp", fail_mkdtemp)
+    hist = tmp_path / "history.log"
+    entry, err = h._download_one(
+        "http://example.com/v?token=T", {}, str(tmp_path), True, str(hist), False, "clip.mp4")
+    assert isinstance(err, OSError)
+    assert entry["status"] == "failed"
+    content = hist.read_text(encoding="utf-8")
+    assert "[失败]" in content and "token=T" not in content
+
+
+def test_main_ydl_opts_sets_timeout_retry_bounds_and_logger(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_single(url, name, ydl_opts, *args, **kwargs):
+        captured.update(ydl_opts)
+        return None
+
+    monkeypatch.setattr(h, "_parse_args", lambda: _main_args(out_dir=str(tmp_path)))
+    monkeypatch.setattr(h, "_load_config", lambda: {})
+    monkeypatch.setattr(h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(h, "_run_single", fake_single)
+    h.main()
+    assert captured["socket_timeout"] == h.SOCKET_TIMEOUT
+    assert captured["retries"] == 0
+    assert captured["fragment_retries"] == h.FRAGMENT_RETRIES
+    assert captured["extractor_retries"] == 0
+    assert isinstance(captured["logger"], h._CliLogger)
+
+
+def test_main_single_failure_prints_redacted_error_and_exits_1(tmp_path, monkeypatch, capsys):
+    err = RuntimeError("HTTP 403 https://cdn.example.com/v?token=SECRET123")
+    monkeypatch.setattr(h, "_parse_args", lambda: _main_args(out_dir=str(tmp_path)))
+    monkeypatch.setattr(h, "_load_config", lambda: {})
+    monkeypatch.setattr(h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(h, "_run_single", lambda *a, **k: err)
+    with pytest.raises(SystemExit) as exc:
+        h.main()
+    assert exc.value.code == 1
+    out = capsys.readouterr()
+    assert "SECRET123" not in out.err and "token=REDACTED" in out.err
+    assert "Traceback" not in out.err
+
+
+def test_main_resolves_config_cookies_relative_to_data_dir(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_single(url, name, ydl_opts, *args, **kwargs):
+        captured.update(ydl_opts)
+        return None
+
+    monkeypatch.setattr(h, "_parse_args", lambda: _main_args(out_dir=str(tmp_path)))
+    monkeypatch.setattr(h, "_load_config", lambda: {"cookies": "conf/cookies.txt"})
+    monkeypatch.setattr(h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(h, "_run_single", fake_single)
+    h.main()
+    assert captured["cookiefile"] == os.path.join(h.DATA_DIR, "conf/cookies.txt")
+
+
+def test_interactive_download_exits_cleanly_on_eof(monkeypatch, capsys):
+    def raise_eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr(builtins, "input", raise_eof)
+    h._interactive_download({}, "out", False, "hist", 0)
+    assert "已退出" in capsys.readouterr().out
+
+
+# --- GUI：任务开始重置进度状态 / 单行 URL+文件名解析 / 轮询兜底 ---
+
+class _FakeProgress:
+    def __init__(self):
+        self.value = 0
+
+    def __setitem__(self, key, val):
+        self.value = val
+
+    def __getitem__(self, key):
+        return self.value
+
+
+class _FakeText:
+    def __init__(self, text):
+        self.text = text
+
+    def get(self, *args):
+        return self.text
+
+
+def _bare_app(gui, url_text="http://example.com/v.m3u8\n", name_value=""):
+    app = gui.App.__new__(gui.App)
+    app.worker = None
+    app.q = queue.Queue()
+    app._qlock = threading.Lock()
+    app.url_text = _FakeText(url_text)
+    app.out_var = types.SimpleNamespace(get=lambda: "")
+    app.name_var = types.SimpleNamespace(get=lambda: name_value)
+    app.cookie_var = types.SimpleNamespace(get=lambda: "")
+    app.proxy_var = types.SimpleNamespace(get=lambda: "")
+    app.progress = _FakeProgress()
+    app._progress_title = "上一轮标题"
+    app._seen_fragments = {1, 2, 3}
+    app.stop_evt = threading.Event()
+    app.status_var = types.SimpleNamespace(set=lambda v: None)
+    return app
+
+
+class _FakeThread:
+    created = []
+
+    def __init__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        _FakeThread.created.append(self)
+
+    def start(self):
+        pass
+
+    def is_alive(self):
+        return False
+
+
+def test_gui_start_resets_progress_state_from_previous_run(tmp_path, monkeypatch):
+    gui = _load_gui()
+    app = _bare_app(gui)
+    _FakeThread.created = []
+    monkeypatch.setattr(gui.threading, "Thread", _FakeThread)
+    monkeypatch.setattr(gui, "_configured_out_dir", lambda: str(tmp_path))
+    app._start()
+    assert app._seen_fragments == set()
+    assert app._progress_title is None
+    assert app.progress.value == 0
+
+
+def test_gui_start_parses_filename_from_single_line(tmp_path, monkeypatch):
+    gui = _load_gui()
+    monkeypatch.setattr(gui.threading, "Thread", _FakeThread)
+    monkeypatch.setattr(gui, "_configured_out_dir", lambda: str(tmp_path))
+
+    _FakeThread.created = []
+    app = _bare_app(gui, url_text="http://example.com/v.m3u8 我的名字\n")
+    app._start()
+    lines, out_dir, name, cookies, proxy, is_batch = _FakeThread.created[-1].kwargs["args"]
+    assert lines == ["http://example.com/v.m3u8"]
+    assert name == "我的名字" and is_batch is False
+
+    _FakeThread.created = []
+    app = _bare_app(gui, url_text="http://example.com/v.m3u8 行内名\n", name_value="输入框名")
+    app._start()
+    _, _, name, _, _, _ = _FakeThread.created[-1].kwargs["args"]
+    assert name == "输入框名"  # 文件名输入框优先于行内文件名
+
+
+def test_gui_poll_queue_reschedules_after_handler_error():
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue()
+    app._qlock = threading.Lock()
+    app._closing = False
+    app.worker = None
+    scheduled = []
+    app.root = types.SimpleNamespace(after=lambda *a: scheduled.append(a), destroy=lambda: None)
+
+    def boom(msg):
+        raise RuntimeError("tcl error")
+
+    app._append_log = boom
+    app.q.put("log line")
+    with pytest.raises(RuntimeError, match="tcl error"):
+        app._poll_queue()
+    assert scheduled and scheduled[-1][0] == 100
+
+
+def test_gui_download_sets_timeout_and_fragment_retries(tmp_path, monkeypatch):
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue()
+    app._qlock = threading.Lock()
+    app.stop_evt = threading.Event()
+    app._tmp_cookie = None
+    captured = {}
+    monkeypatch.setattr(gui, "_build_logger", lambda put: None)
+    monkeypatch.setattr(gui.h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(gui.h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(gui.h, "_load_config", lambda: {})
+
+    def fake_single(url, name, ydl_opts, *args, **kwargs):
+        captured.update(ydl_opts)
+        return None
+
+    monkeypatch.setattr(gui.h, "_run_single", fake_single)
+    app._download(["http://example.com"], str(tmp_path), None, None, None, False)
+    assert captured["socket_timeout"] == gui.h.SOCKET_TIMEOUT
+    assert captured["fragment_retries"] == gui.h.FRAGMENT_RETRIES
+    assert captured["extractor_retries"] == 0
+    assert captured["retries"] == 0

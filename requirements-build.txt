@@ -2,3 +2,6 @@
 pyinstaller==6.16.0
 yt-dlp==2026.11.23
 pytest==8.4.2
+# 让 yt-dlp 原生解密 AES-128 HLS（hlsnative）：缺它时 yt-dlp 会把整条流交给 ffmpeg 子进程，
+# 子进程的 stderr 不经过 logger 脱敏（会把带 token 的 URL 原样打到控制台），也拿不到分片进度/取消
+pycryptodomex==3.24.2
