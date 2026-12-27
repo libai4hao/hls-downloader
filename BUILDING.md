@@ -9,7 +9,7 @@ python -m pip install -r requirements-build.txt
 python -m pytest -q
 ```
 
-其中 `pycryptodomex` 用于 yt-dlp 原生解密 AES-128 HLS（`hlsnative` + 本地 `FixupM3u8`）：缺它时 yt-dlp 会把带加密的流交给 ffmpeg 子进程下载，子进程 stderr 绕过 logger 脱敏（会把带 token 的 URL 原样打到控制台），且没有分片级进度/取消。源码运行请用 `python -m pip install -r requirements.txt`（`yt-dlp` + `pycryptodomex`，与构建依赖的运行时项一致）；源码环境确实缺 `Cryptodome` 时，`_harden_external_fallback()` 会给 ffmpeg 兜底下载器加 `-loglevel quiet` 静默其输出（失败只报 `ffmpeg exited with code N`，不再打印带 token 的 URL）。修改该依赖后用 `gh run view` 检查 release 构建日志里没有 `Hidden import "Cryptodome" not found` 一类告警；CI 各构建 job 已断言 `_internal/Cryptodome/Cipher` 存在（`release.yml` 与 `test.yml` 的 GUI job），并在发布包里实跑一条 AES-128 流确认日志出现 `[hlsnative] Total fragments`。
+其中 `pycryptodomex` 用于 yt-dlp 原生解密 AES-128 HLS（`hlsnative` + 本地 `FixupM3u8`）：缺它时 yt-dlp 会把带加密的流交给 ffmpeg 子进程下载，子进程 stderr 绕过 logger 脱敏（会把带 token 的 URL 原样打到控制台），且没有分片级进度/取消。源码运行请用 `python -m pip install -r requirements.txt`（`yt-dlp` + `pycryptodomex`，与构建依赖的运行时项一致）；源码环境确实缺 `Cryptodome` 时，`_harden_external_fallback()` 会给 ffmpeg 兜底下载器加 `-loglevel quiet` 静默其输出（失败只报 `ffmpeg exited with code N`，不再打印带 token 的 URL）；此时 CLI 会在 stderr、GUI 会在日志面板提示已回退（`FFMPEG_FALLBACK_HINT`），失败信息经 `_fallback_error_hint()` 追加「ffmpeg 输出被静默 + 安装 requirements.txt 可走原生解密」的原因说明（发布包内置 pycryptodomex，不受影响）。修改该依赖后用 `gh run view` 检查 release 构建日志里没有 `Hidden import "Cryptodome" not found` 一类告警；CI 各构建 job 已断言 `_internal/Cryptodome/Cipher` 存在（`release.yml` 与 `test.yml` 的 GUI job），并在发布包里实跑一条 AES-128 流确认日志出现 `[hlsnative] Total fragments`。
 
 ## 本地构建
 

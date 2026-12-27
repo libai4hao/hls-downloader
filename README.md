@@ -15,7 +15,7 @@
 |------|------|----------|
 | Python 3.11+ | `python` 在 PATH 即可 |
 | yt-dlp | 系统已装则直接用；否则把 `ytdlp_lib/` 放到脚本同目录/上级目录 |
-| pycryptodomex | yt-dlp 原生解密 AES-128 HLS（`hlsnative`）所需；源码运行建议 `python -m pip install -r requirements.txt`（缺它时仍可下载，但会回退 ffmpeg 子进程：没有分片进度/取消，程序会给 ffmpeg 加 `-loglevel quiet` 静默其输出防止带 token 的 URL 泄露） |
+| pycryptodomex | yt-dlp 原生解密 AES-128 HLS（`hlsnative`）所需；源码运行建议 `python -m pip install -r requirements.txt`（缺它时仍可下载，但会回退 ffmpeg 子进程：没有分片进度/取消，程序启动时会输出提示（CLI 到 stderr、GUI 到日志面板），给 ffmpeg 加 `-loglevel quiet` 静默其输出防止带 token 的 URL 泄露，下载失败时还会在错误里附一句原因与安装建议） |
 | ffmpeg | 解压到脚本同目录或上级目录（形如 `ffmpeg-xxx/bin/`），或设环境变量 `FFMPEG_LOCATION` 指向 `bin` |
 
 依赖（yt-dlp、ffmpeg）体积大，**不进 git**，见 [.gitignore](.gitignore)。

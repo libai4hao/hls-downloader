@@ -132,3 +132,28 @@
 - 源码环境缺 `Cryptodome` 时仍走 ffmpeg 子进程（无分片进度、无中途取消、失败没有 ffmpeg 细节）；已用 `requirements.txt` 与 `-loglevel quiet` 兜底，发布包内置 `pycryptodomex` 不受影响。
 - `--self-test-error-redaction` 是 GUI 入口内嵌的隐藏自检参数（不创建窗口、不弹真实对话框），仅冒烟脚本使用。
 - 完整版（内置 ffmpeg）的 `build_cli.spec` / `build_portable.spec` 仍只在 release workflow 的 Windows runner 上验证。
+
+---
+
+## 第五轮残留项收尾（v1.12.5 之后，随 v1.12.6 发布）
+
+处理 v1.12.5「仍保留的边界」三项：
+
+| # | 原边界 | 处理 |
+|---|--------|------|
+| 1 | 源码缺 `pycryptodomex` 时加密流仍走 ffmpeg 子进程：用户不知道为何没有分片进度/取消，失败只有 `ffmpeg exited with code N` | 新增 `FFMPEG_FALLBACK_HINT` 常量与 `_fallback_error_hint(err)`：CLI `main()` 在 `_harden_external_fallback(ydl_opts)` 返回 True 时向 stderr 打印提示，GUI `_download` 同样 `log(h.FFMPEG_FALLBACK_HINT)` 到日志面板；缺 Cryptodome 且错误文本含 `ffmpeg exited with code` 时，失败信息追加「缺 pycryptodomex 时加密流回退 ffmpeg 且其输出被静默；安装 requirements.txt 可走原生解密并看到完整报错」后缀；`_run_batch` 失败日志、`_interactive_download` 失败打印、CLI 单条失败打印、GUI 单条失败日志均经过 `_fallback_error_hint`（发布包内置 pycryptodomex，以上均不触发） |
+| 2 | GUI `--self-test-error-redaction` 隐藏自检参数只经冒烟脚本间接覆盖，`main()` 的 argv 分派无单测 | 新增 `test_gui_main_self_test_mode_writes_result_and_exit_code`（直接调 `gui.main()` 验成功/失败两种 argv 下结果文件与退出码）；扩充 `test_main_hardens_ffmpeg_fallback_when_cryptodome_missing` / `test_gui_download_hardens_ffmpeg_fallback_when_cryptodome_missing` 断言提示输出；新增 `test_fallback_error_hint_only_for_missing_cryptodome_ffmpeg_exit`、`test_gui_download_failure_log_includes_fallback_hint`；`test_gui_reports_cancelled_download` 过滤队列里的非 tuple 项（无 Cryptodome 环境下队列多出一条提示字符串） |
+| 3 | 完整版（`HLS_BUNDLE_FFMPEG=1`）的 `build_cli.spec` / `build_portable.spec` 未在本地验证 | 本地按完整版流程验证（见下「验证」），spec 无需改动 |
+
+### 验证
+
+- `pytest -q`（`D:\dev\python`，无 pycryptodomex）：92 passed / 1 skipped（原 89 / 1，净增 3）。
+- 源码子进程实跑（`D:\dev\python`，本地 AES-128 HLS，URL 带 `?token=SECRET123&sig=XYZ`）：
+  - 成功：exit 0、输出 `index [index].mp4`、stdout/stderr 无 token；stderr 首行为 `FFMPEG_FALLBACK_HINT` 提示，次行为 yt-dlp 的「pycryptodomex is not available; extraction will be delegated to ffmpeg」；
+  - 删掉 key 制造失败：exit 1、无 token；stderr 为 `ERROR: ffmpeg exited with code 3199971767` 与 `错误：下载失败：ERROR: ffmpeg exited with code 3199971767（缺 pycryptodomex 时加密流回退 ffmpeg 且其输出被静默；安装 requirements.txt 可走原生解密并看到完整报错）`。
+- 完整版本地构建（`.venv_build`，PyInstaller 6.22.3，`HLS_BUNDLE_FFMPEG=1`；源码 + `ytdlp_lib` + 本地 ffmpeg 复制到 `%TEMP%` 的临时仓库副本，`ffmpeg-bundled/bin/` 放 `ffmpeg.exe`/`ffprobe.exe`，产物到临时目录，验证后全部清理）：
+  - `build_cli.spec` 与 `build_portable.spec` 均 exit 0；产物含 `_internal/ffmpeg/bin/ffmpeg.exe`、`_internal/ffmpeg/bin/ffprobe.exe` 与 `_internal/Cryptodome/Cipher`；portable 目录为 `_internal/`（约 496 MB）+ `hls_download_gui.exe` + `hls_download.exe`；
+  - `tools/smoke_gui_error_redaction.py` 对完整版 portable 输出 `OK: messagebox payload redacted (...); dist exe ran (hls_download_gui.exe)`；`hls_download.exe --help` 正常；
+  - 完整版 `hls_download.exe` 在 `PATH=C:\Windows\System32;C:\Windows`（无 ffmpeg）下实跑本地 AES-128 HLS（带 token）：exit 0、日志有 `[hlsnative] Total fragments: 1` 与 `[FixupM3u8]`（内置 ffmpeg 生效）、输出 `index [index].mp4`、无 token、无回退提示（内置 pycryptodomex 生效）。
+- 代码地图：146 处既有行号引用按 `ccfa8e4` 与新工作区 diff 重映射，新增常量/函数行并更新说明；共 150 处引用通过行界校验，53 个符号行范围与 AST 一致、0 失配。
+- `.venv_build` 仅用于本地构建验证，未改动 `requirements.txt` / `requirements-build.txt` / spec / CI 配置。
