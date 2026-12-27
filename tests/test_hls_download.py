@@ -668,7 +668,7 @@ def test_gui_reports_cancelled_download(tmp_path, monkeypatch):
     items = []
     while not app.q.empty():
         items.append(app.q.get_nowait())
-    statuses = [payload for kind, payload in items if kind == "__status__"]
+    statuses = [it[1] for it in items if isinstance(it, tuple) and it[0] == "__status__"]
     assert statuses[-1] == "已停止"
 
 
@@ -1286,7 +1286,7 @@ def test_harden_external_fallback_preserves_existing_args_and_skips_with_cryptod
     assert opts2 == {}
 
 
-def test_main_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, monkeypatch):
+def test_main_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, monkeypatch, capsys):
     captured = {}
 
     def fake_single(url, name, ydl_opts, *args, **kwargs):
@@ -1301,6 +1301,7 @@ def test_main_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, monkeypa
     monkeypatch.setattr(h, "_run_single", fake_single)
     h.main()
     assert captured["external_downloader_args"] == {"ffmpeg_i": ["-loglevel", "quiet"]}
+    assert "pycryptodomex" in capsys.readouterr().err
 
 
 def test_gui_download_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, monkeypatch):
@@ -1324,6 +1325,38 @@ def test_gui_download_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, 
     monkeypatch.setattr(gui.h, "_run_single", fake_single)
     app._download(["http://example.com"], str(tmp_path), None, None, None, False)
     assert captured["external_downloader_args"] == {"ffmpeg_i": ["-loglevel", "quiet"]}
+    logs = [it for it in list(app.q.queue) if isinstance(it, str)]
+    assert any("pycryptodomex" in s for s in logs)  # 降级提示进入 GUI 日志面板
+
+
+# --- 缺 pycryptodomex 的兜底提示：只在 ffmpeg 兜底失败时补充原因 ---
+
+def test_fallback_error_hint_only_for_missing_cryptodome_ffmpeg_exit(monkeypatch):
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    msg = h._fallback_error_hint(RuntimeError("ERROR: ffmpeg exited with code 1"))
+    assert msg.startswith("ERROR: ffmpeg exited with code 1")
+    assert "requirements.txt" in msg
+    assert h._fallback_error_hint("HTTP 403 Forbidden") == "HTTP 403 Forbidden"
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: True)
+    assert h._fallback_error_hint("ERROR: ffmpeg exited with code 1") == "ERROR: ffmpeg exited with code 1"
+
+
+def test_gui_download_failure_log_includes_fallback_hint(tmp_path, monkeypatch):
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue()
+    app._qlock = threading.Lock()
+    app.stop_evt = threading.Event()
+    app._tmp_cookie = None
+    monkeypatch.setattr(gui, "_build_logger", lambda put: None)
+    monkeypatch.setattr(gui.h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(gui.h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(gui.h, "_load_config", lambda: {})
+    monkeypatch.setattr(gui.h, "_has_cryptodome", lambda: False)
+    monkeypatch.setattr(gui.h, "_run_single", lambda *a, **k: RuntimeError("ERROR: ffmpeg exited with code 2"))
+    app._download(["http://example.com"], str(tmp_path), None, None, None, False)
+    logs = [it for it in list(app.q.queue) if isinstance(it, str)]
+    assert any("下载失败" in s and "requirements.txt" in s for s in logs)
 
 
 # --- GUI 产物自检入口（hls_download_gui.exe --self-test-error-redaction）---
@@ -1339,3 +1372,21 @@ def test_gui_error_redaction_self_test_detects_unredacted_payload(monkeypatch):
     monkeypatch.setattr(gui.h, "_redact_sensitive_text", lambda text: text)
     ok, detail = gui.run_error_redaction_self_test()
     assert ok is False and "SECRET123" in detail
+
+
+def test_gui_main_self_test_mode_writes_result_and_exit_code(tmp_path, monkeypatch):
+    gui = _load_gui()
+    result = tmp_path / "result.txt"
+    monkeypatch.setattr(gui.sys, "argv", ["hls_download_gui.exe", "--self-test-error-redaction", str(result)])
+    with pytest.raises(SystemExit) as exc:
+        gui.main()
+    assert exc.value.code == 0
+    assert result.read_text(encoding="utf-8").startswith("OK: messagebox payload redacted")
+
+    result2 = tmp_path / "result2.txt"
+    monkeypatch.setattr(gui, "run_error_redaction_self_test", lambda: (False, "FAIL: boom"))
+    monkeypatch.setattr(gui.sys, "argv", ["hls_download_gui.exe", "--self-test-error-redaction", str(result2)])
+    with pytest.raises(SystemExit) as exc2:
+        gui.main()
+    assert exc2.value.code == 1
+    assert "FAIL: boom" in result2.read_text(encoding="utf-8")

@@ -63,6 +63,12 @@ MAX_HISTORY_DETAIL = 200
 SOCKET_TIMEOUT = 20
 # 单个分片失败时的原地重试次数（避免一片失败就整个任务从头再下）
 FRAGMENT_RETRIES = 3
+# 源码环境缺 pycryptodomex 时的提示：加密流回退 ffmpeg 子进程，且其输出已被静默防泄露
+FFMPEG_FALLBACK_HINT = (
+    "提示：未检测到 pycryptodomex，加密 HLS 会回退 ffmpeg 子进程下载"
+    "（无分片进度、停止需等整条结束，ffmpeg 输出已静默防止链接泄露）；"
+    "建议执行 pip install -r requirements.txt 启用原生解密。"
+)
 
 
 class DownloadCancelled(Exception):
@@ -144,6 +150,18 @@ def _harden_external_fallback(ydl_opts):
         ff_args = ["-loglevel", "quiet", *ff_args]
     args["ffmpeg_i"] = ff_args
     return True
+
+
+def _fallback_error_hint(err):
+    """缺 pycryptodomex 且失败原因是 ffmpeg 兜底下载器退出时，补一句原因与解决办法。
+
+    ffmpeg 输出已被 `-loglevel quiet` 静默（防带 token 的 URL 泄露），用户只能看到
+    `ffmpeg exited with code N`；这里说明为什么没有细节、怎么拿回完整报错。
+    """
+    text = str(err)
+    if not text or _has_cryptodome() or "ffmpeg exited with code" not in text:
+        return text
+    return text + "（缺 pycryptodomex 时加密流回退 ffmpeg 且其输出被静默；安装 requirements.txt 可走原生解密并看到完整报错）"
 
 
 def _load_config():
@@ -742,7 +760,7 @@ def _run_batch(items, ydl_opts, out_dir, history_enabled, history_file, overwrit
             ok += 1
         else:
             pending.append((url, name))
-            log(f"[{i}/{len(items)}] 下载失败: {_redact_sensitive_text(url)}（{_redact_sensitive_text(err)}）")
+            log(f"[{i}/{len(items)}] 下载失败: {_redact_sensitive_text(url)}（{_redact_sensitive_text(_fallback_error_hint(err))}）")
     if stop_evt is not None and stop_evt.is_set():
         log("已停止。")
         return ok, 0, None
@@ -796,7 +814,7 @@ def _interactive_download(ydl_opts, out_dir, history_enabled, history_file, retr
         err = _run_single(url, name, ydl_opts, out_dir, history_enabled,
                           history_file, False, retries)
         if err is not None:
-            print(f"下载失败：{_redact_sensitive_text(err)}")
+            print(f"下载失败：{_redact_sensitive_text(_fallback_error_hint(err))}")
         else:
             print("下载成功。")
 
@@ -876,7 +894,8 @@ def main():
             "logger": _CliLogger(),
         }
         # 源码环境没装 pycryptodomex 时，加密流会回退 ffmpeg 子进程：静默其 stderr 防 token 泄露
-        _harden_external_fallback(ydl_opts)
+        if _harden_external_fallback(ydl_opts):
+            print(FFMPEG_FALLBACK_HINT, file=sys.stderr)
 
         # 登录态
         if cookies:
@@ -919,7 +938,7 @@ def main():
                               history_enabled, history_file, args.overwrite, retries)
             if err is not None:
                 # 不裸抛异常：避免把 yt-dlp 内部栈和可能未脱敏的报错原文打到 stderr
-                print(f"错误：下载失败：{_redact_sensitive_text(err)}", file=sys.stderr)
+                print(f"错误：下载失败：{_redact_sensitive_text(_fallback_error_hint(err))}", file=sys.stderr)
                 sys.exit(1)
     finally:
         if tmp_cookie and os.path.isfile(tmp_cookie):

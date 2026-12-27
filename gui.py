@@ -355,7 +355,8 @@ class App:
                 "progress_hooks": [lambda d: self._progress_hook(d, prefix)],
             }
             # 源码环境没装 pycryptodomex 时，加密流会回退 ffmpeg 子进程：静默其 stderr 防 token 泄露
-            h._harden_external_fallback(ydl_opts)
+            if h._harden_external_fallback(ydl_opts):
+                log(h.FFMPEG_FALLBACK_HINT)
 
             if cookies:
                 if h._is_json_cookie_file(cookies):
@@ -417,7 +418,7 @@ class App:
                 if self.stop_evt.is_set():
                     self._queue_put(("__status__", "已停止"), critical=True)
                 elif err is not None:
-                    log(f"下载失败：{err}")
+                    log(f"下载失败：{h._fallback_error_hint(err)}")
                     self._queue_put(("__status__", "❌ 下载失败"), critical=True)
                 else:
                     self._queue_put(("__status__", "✅ 下载成功"), critical=True)
