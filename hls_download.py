@@ -69,6 +69,11 @@ FFMPEG_FALLBACK_HINT = (
     "（无分片进度、停止需等整条结束，ffmpeg 输出已静默防止链接泄露）；"
     "建议执行 pip install -r requirements.txt 启用原生解密。"
 )
+# `_fallback_error_hint()` 追加在 ffmpeg 兜底失败信息后的原因后缀（同时用于幂等判断）
+FALLBACK_ERROR_SUFFIX = (
+    "（缺 pycryptodomex 时加密流回退 ffmpeg 且其输出被静默；"
+    "安装 requirements.txt 可走原生解密并看到完整报错）"
+)
 
 
 class DownloadCancelled(Exception):
@@ -140,15 +145,25 @@ def _harden_external_fallback(ydl_opts):
     `Input #0, hls, from 'http://...?token=...'` 原样打出来（实测）。这里给 ffmpeg 输入
     参数加 `-loglevel quiet`：子进程不再输出，失败时由 yt-dlp 的 report_error 经脱敏
     logger 报「ffmpeg exited with code N」。装有 Cryptodome（发布包已内置）时不做改动。
-    返回是否施加了兜底。
+    已有任何 `-loglevel`（如 `-loglevel error`）也会被移除并统一为 `-loglevel quiet`，
+    避免非 quiet 级别仍把带 URL 的 ffmpeg 报错打到控制台。返回是否施加了兜底。
     """
     if _has_cryptodome():
         return False
     args = ydl_opts.setdefault("external_downloader_args", {})
+    rest = []
     ff_args = list(args.get("ffmpeg_i") or [])
-    if "-loglevel" not in ff_args:
-        ff_args = ["-loglevel", "quiet", *ff_args]
-    args["ffmpeg_i"] = ff_args
+    i = 0
+    while i < len(ff_args):
+        if ff_args[i] == "-loglevel":
+            i += 2  # 连同其值一起丢弃（末尾悬空时只丢选项本身）
+            continue
+        if ff_args[i].startswith("-loglevel="):
+            i += 1
+            continue
+        rest.append(ff_args[i])
+        i += 1
+    args["ffmpeg_i"] = ["-loglevel", "quiet", *rest]
     return True
 
 
@@ -157,11 +172,13 @@ def _fallback_error_hint(err):
 
     ffmpeg 输出已被 `-loglevel quiet` 静默（防带 token 的 URL 泄露），用户只能看到
     `ffmpeg exited with code N`；这里说明为什么没有细节、怎么拿回完整报错。
+    幂等：已带原因后缀的文本原样返回，可在多个展示层重复调用。
     """
     text = str(err)
-    if not text or _has_cryptodome() or "ffmpeg exited with code" not in text:
+    if (not text or _has_cryptodome() or "ffmpeg exited with code" not in text
+            or text.endswith(FALLBACK_ERROR_SUFFIX)):
         return text
-    return text + "（缺 pycryptodomex 时加密流回退 ffmpeg 且其输出被静默；安装 requirements.txt 可走原生解密并看到完整报错）"
+    return text + FALLBACK_ERROR_SUFFIX
 
 
 def _load_config():

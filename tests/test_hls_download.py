@@ -1286,6 +1286,25 @@ def test_harden_external_fallback_preserves_existing_args_and_skips_with_cryptod
     assert opts2 == {}
 
 
+def test_harden_external_fallback_overrides_non_quiet_loglevel(monkeypatch):
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    # 已有任意级别（含错误/警告/末尾无值）都统一收敛为前置 quiet，其余参数保持原序
+    for original in (
+        ["-loglevel", "error", "-threads", "1"],
+        ["-loglevel=warning", "-threads", "1"],
+        ["-threads", "1", "-loglevel", "info"],
+    ):
+        opts = {"external_downloader_args": {"ffmpeg_i": list(original)}}
+        assert h._harden_external_fallback(opts) is True
+        assert opts["external_downloader_args"]["ffmpeg_i"] == ["-loglevel", "quiet", "-threads", "1"]
+    opts = {"external_downloader_args": {"ffmpeg_i": ["-loglevel", "quiet", "-threads", "1"]}}
+    assert h._harden_external_fallback(opts) is True  # 已 quiet：幂等，不重复叠加
+    assert opts["external_downloader_args"]["ffmpeg_i"] == ["-loglevel", "quiet", "-threads", "1"]
+    opts = {"external_downloader_args": {"ffmpeg_i": ["-loglevel"]}}
+    assert h._harden_external_fallback(opts) is True
+    assert opts["external_downloader_args"]["ffmpeg_i"] == ["-loglevel", "quiet"]
+
+
 def test_main_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, monkeypatch, capsys):
     captured = {}
 
@@ -1341,6 +1360,75 @@ def test_fallback_error_hint_only_for_missing_cryptodome_ffmpeg_exit(monkeypatch
     assert h._fallback_error_hint("ERROR: ffmpeg exited with code 1") == "ERROR: ffmpeg exited with code 1"
 
 
+def test_fallback_error_hint_is_idempotent(monkeypatch):
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    once = h._fallback_error_hint("ERROR: ffmpeg exited with code 1")
+    again = h._fallback_error_hint(once)
+    assert again == once
+    assert once.count(h.FALLBACK_ERROR_SUFFIX) == 1
+
+
+def test_main_single_failure_appends_fallback_hint_when_cryptodome_missing(tmp_path, monkeypatch, capsys):
+    err = RuntimeError("ERROR: ffmpeg exited with code 3199971767")
+    monkeypatch.setattr(h, "_parse_args", lambda: _main_args(out_dir=str(tmp_path)))
+    monkeypatch.setattr(h, "_load_config", lambda: {})
+    monkeypatch.setattr(h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    monkeypatch.setattr(h, "_run_single", lambda *a, **k: err)
+    with pytest.raises(SystemExit) as exc:
+        h.main()
+    assert exc.value.code == 1
+    out = capsys.readouterr()
+    assert "未检测到 pycryptodomex" in out.err  # 启动时的回退提示
+    assert "错误：下载失败：ERROR: ffmpeg exited with code 3199971767" in out.err
+    assert out.err.count(h.FALLBACK_ERROR_SUFFIX) == 1
+
+
+def test_main_skips_fallback_hint_when_cryptodome_present(tmp_path, monkeypatch, capsys):
+    captured = {}
+
+    def fake_single(url, name, ydl_opts, *args, **kwargs):
+        captured.update(ydl_opts)
+        return None
+
+    monkeypatch.setattr(h, "_parse_args", lambda: _main_args(out_dir=str(tmp_path)))
+    monkeypatch.setattr(h, "_load_config", lambda: {})
+    monkeypatch.setattr(h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: True)
+    monkeypatch.setattr(h, "_run_single", fake_single)
+    h.main()
+    assert "external_downloader_args" not in captured
+    assert "pycryptodomex" not in capsys.readouterr().err
+
+
+def test_run_batch_failure_log_includes_fallback_hint(tmp_path, monkeypatch):
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    monkeypatch.setattr(h, "DEFAULT_FAILED_FILE", str(tmp_path / "failed.txt"))
+    monkeypatch.setattr(h, "_download_one", lambda *a, **k: ({}, RuntimeError("ERROR: ffmpeg exited with code 3")))
+    logs = []
+    ok, fail, _ = h._run_batch(
+        [("http://example.com/v.m3u8", None)], {}, str(tmp_path), False,
+        "history", False, 0, log=logs.append,
+    )
+    assert (ok, fail) == (0, 1)
+    failures = [s for s in logs if "下载失败" in s]
+    assert failures and "ffmpeg exited with code 3" in failures[0] and "requirements.txt" in failures[0]
+
+
+def test_interactive_download_failure_print_includes_fallback_hint(monkeypatch, capsys):
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    answers = iter(["http://example.com/v.m3u8", "", ""])
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(answers))
+    monkeypatch.setattr(h, "_run_single", lambda *a, **k: RuntimeError("ERROR: ffmpeg exited with code 7"))
+    h._interactive_download({}, "out", False, "hist", 0)
+    out = capsys.readouterr().out
+    assert "下载失败：ERROR: ffmpeg exited with code 7" in out
+    assert "requirements.txt" in out
+    assert "已退出" in out
+
+
 def test_gui_download_failure_log_includes_fallback_hint(tmp_path, monkeypatch):
     gui = _load_gui()
     app = gui.App.__new__(gui.App)
@@ -1357,6 +1445,31 @@ def test_gui_download_failure_log_includes_fallback_hint(tmp_path, monkeypatch):
     app._download(["http://example.com"], str(tmp_path), None, None, None, False)
     logs = [it for it in list(app.q.queue) if isinstance(it, str)]
     assert any("下载失败" in s and "requirements.txt" in s for s in logs)
+
+
+def test_gui_download_skips_fallback_hint_when_cryptodome_present(tmp_path, monkeypatch):
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue()
+    app._qlock = threading.Lock()
+    app.stop_evt = threading.Event()
+    app._tmp_cookie = None
+    captured = {}
+    monkeypatch.setattr(gui, "_build_logger", lambda put: None)
+    monkeypatch.setattr(gui.h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(gui.h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(gui.h, "_load_config", lambda: {})
+    monkeypatch.setattr(gui.h, "_has_cryptodome", lambda: True)
+
+    def fake_single(url, name, ydl_opts, *args, **kwargs):
+        captured.update(ydl_opts)
+        return None
+
+    monkeypatch.setattr(gui.h, "_run_single", fake_single)
+    app._download(["http://example.com"], str(tmp_path), None, None, None, False)
+    assert "external_downloader_args" not in captured
+    logs = [it for it in list(app.q.queue) if isinstance(it, str)]
+    assert not any("pycryptodomex" in s for s in logs)
 
 
 # --- GUI 产物自检入口（hls_download_gui.exe --self-test-error-redaction）---
