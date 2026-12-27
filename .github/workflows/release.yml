@@ -80,6 +80,7 @@ jobs:
           pyinstaller --noconfirm --workpath build/pyi-cli --distpath dist build_cli.spec
           dist/hls_download/hls_download.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "CLI smoke test failed" }
+          if (!(Test-Path 'dist/hls_download/_internal/Cryptodome/Cipher')) { throw "Cryptodome missing from CLI build (AES-128 needs hlsnative)" }
           Copy-Item README.md, config.example.json dist/hls_download/
           Compress-Archive -Path dist/hls_download -DestinationPath hls-downloader-cli.zip -CompressionLevel Optimal
       - uses: actions/upload-artifact@v7
@@ -116,9 +117,11 @@ jobs:
           $full = 'dist/full/hls_downloader_portable'
           & (Join-Path $full 'hls_download.exe') --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Portable CLI smoke test failed" }
+          if (!(Test-Path (Join-Path $full '_internal/Cryptodome/Cipher'))) { throw "Cryptodome missing from portable build (AES-128 needs hlsnative)" }
           Copy-Item README.md, config.example.json $full/
-          # GUI 弹窗脱敏冒烟：无显示环境直接驱动 _poll_queue 的 __error__ 分支，
-          # 断言 messagebox 收到的是脱敏后文本（不依赖 Tk 主循环与真实弹窗）。
+          # GUI 弹窗脱敏冒烟：运行产物里的真实 hls_download_gui.exe 自检模式
+          # （--self-test-error-redaction，无显示环境驱动 _poll_queue 的 __error__ 分支，
+          #  断言 messagebox 与日志面板收到的都是脱敏文本；不依赖 Tk 主循环与真实弹窗）。
           python tools/smoke_gui_error_redaction.py (Resolve-Path $full).Path
           if ($LASTEXITCODE -ne 0) { throw "GUI error redaction smoke test failed" }
           $gui = Start-Process -FilePath (Resolve-Path (Join-Path $full 'hls_download_gui.exe')) -PassThru
@@ -155,6 +158,7 @@ jobs:
           pyinstaller --noconfirm --workpath build/pyi-portable-slim --distpath dist/slim build_portable.spec
           $slim = 'dist/slim/hls_downloader_portable'
           if (Test-Path (Join-Path $slim '_internal/ffmpeg')) { throw "Slim build unexpectedly contains bundled FFmpeg" }
+          if (!(Test-Path (Join-Path $slim '_internal/Cryptodome/Cipher'))) { throw "Cryptodome missing from slim build (AES-128 needs hlsnative)" }
           & (Join-Path $slim 'hls_download.exe') --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Slim CLI smoke test failed" }
           Copy-Item README.md, config.example.json $slim/

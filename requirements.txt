@@ -1,0 +1,5 @@
+# 源码运行依赖（与 requirements-build.txt 的运行时项保持一致）：
+# yt-dlp 负责解析/下载；pycryptodomex 让 AES-128 HLS 走 yt-dlp 原生解密（hlsnative），
+# 不回退到 ffmpeg 子进程（子进程 stderr 不经过日志脱敏，也没有分片进度/取消）。
+yt-dlp==2026.11.23
+pycryptodomex==3.24.2

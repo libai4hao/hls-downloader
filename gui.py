@@ -4,7 +4,9 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
+import types
 
 import hls_download as h
 
@@ -352,6 +354,8 @@ class App:
                 "logger": _build_logger(self._queue_put),
                 "progress_hooks": [lambda d: self._progress_hook(d, prefix)],
             }
+            # 源码环境没装 pycryptodomex 时，加密流会回退 ffmpeg 子进程：静默其 stderr 防 token 泄露
+            h._harden_external_fallback(ydl_opts)
 
             if cookies:
                 if h._is_json_cookie_file(cookies):
@@ -425,7 +429,54 @@ class App:
             self._cleanup_tmp_cookie()
 
 
+def run_error_redaction_self_test():
+    """无显示环境自检：把一条带 token 的错误推进 `_poll_queue`，验证弹窗与日志都已脱敏。
+
+    供打包产物冒烟用（`hls_download_gui.exe --self-test-error-redaction <结果文件>`）：
+    直接运行真实 exe 里的这份代码，不创建 Tk 根窗口、不弹真实对话框。
+    返回 (ok, message)。
+    """
+    secret_url = "failed https://cdn.example.com/v/video.m3u8?token=SECRET123&sig=XYZ"
+    shown = {}
+    original = messagebox.showerror
+    messagebox.showerror = lambda title, msg: shown.update(title=title, msg=msg)
+    try:
+        app = App.__new__(App)
+        app.q = queue.Queue()
+        app._qlock = threading.Lock()
+        app.status_var = types.SimpleNamespace(set=lambda v: None)
+        appended = []
+        app._append_log = appended.append
+        app.root = types.SimpleNamespace(after=lambda *a: None)
+        app.worker = None
+        app._closing = False
+        app.q.put(("__error__", secret_url))
+        app._poll_queue()
+    finally:
+        messagebox.showerror = original
+
+    msg = shown.get("msg", "")
+    if "SECRET123" in msg or "XYZ" in msg:
+        return False, f"FAIL: messagebox received unredacted payload: {msg!r}"
+    if "token=REDACTED" not in msg:
+        return False, f"FAIL: messagebox payload missing redaction marker: {msg!r}"
+    if any("SECRET123" in m for m in appended):
+        return False, "FAIL: log panel received unredacted payload"
+    return True, f"OK: messagebox payload redacted ({msg!r})"
+
+
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--self-test-error-redaction":
+        # 产物自检模式（CI 冒烟用）：windowed exe 没有 stdout，结果写入第二个参数指定的文件
+        ok, detail = run_error_redaction_self_test()
+        out_path = sys.argv[2] if len(sys.argv) >= 3 else None
+        if out_path:
+            try:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write(detail + "\n")
+            except OSError:
+                ok = False
+        raise SystemExit(0 if ok else 1)
     root = tk.Tk()
     App(root)
     root.mainloop()

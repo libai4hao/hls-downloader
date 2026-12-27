@@ -34,6 +34,7 @@ hls_download.py — 加密 HLS 视频下载器（yt-dlp + ffmpeg 封装）
 """
 import argparse
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -113,6 +114,36 @@ def _setup_ytdlp():
             sys.path.insert(0, lib)
             return
     raise RuntimeError("错误：找不到 yt_dlp。请安装 yt-dlp，或把 ytdlp_lib 放到脚本同目录/上级目录。")
+
+
+def _has_cryptodome():
+    """yt-dlp 原生解密 AES-128 HLS（hlsnative）依赖 pycryptodomex（模块名 Cryptodome）。"""
+    if "Cryptodome" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("Cryptodome") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _harden_external_fallback(ydl_opts):
+    """缺 Cryptodome 时让 ffmpeg 兜底下载器静默输出，防止带 token 的 URL 泄露到控制台。
+
+    没有 Cryptodome 时 yt-dlp 会把加密 HLS 交给 FFmpegFD，而它 Popen(ffmpeg) 时把
+    stderr 直接继承到控制台（不经过 params['logger'] 脱敏），ffmpeg 会把
+    `Input #0, hls, from 'http://...?token=...'` 原样打出来（实测）。这里给 ffmpeg 输入
+    参数加 `-loglevel quiet`：子进程不再输出，失败时由 yt-dlp 的 report_error 经脱敏
+    logger 报「ffmpeg exited with code N」。装有 Cryptodome（发布包已内置）时不做改动。
+    返回是否施加了兜底。
+    """
+    if _has_cryptodome():
+        return False
+    args = ydl_opts.setdefault("external_downloader_args", {})
+    ff_args = list(args.get("ffmpeg_i") or [])
+    if "-loglevel" not in ff_args:
+        ff_args = ["-loglevel", "quiet", *ff_args]
+    args["ffmpeg_i"] = ff_args
+    return True
 
 
 def _load_config():
@@ -478,6 +509,28 @@ def _redact_url(url):
     return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@", r"\1<redacted>@", redacted)
 
 
+def _redact_url_in_text(text):
+    """对文本中出现的每个 URL 遮 userinfo 并把查询串折叠为 `<redacted>`，其余文字原样保留。
+
+    历史详情的错误文本里 URL 后面往往还有说明（如 `...url?token=... (retry 3)` 或文件路径），
+    直接整串 `_redact_url` 会在第一个 `?` 处把后续文字一起截掉；这里只对 URL 片段做折叠。
+    """
+    if not text:
+        return text
+    url_pattern = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+    trailing = ".,;:!?)]}\u3002，；）》」』"
+
+    def replace(match):
+        raw = match.group(0)
+        suffix = ""
+        while raw and raw[-1] in trailing:
+            suffix = raw[-1] + suffix
+            raw = raw[:-1]
+        return _redact_url(raw) + suffix
+
+    return url_pattern.sub(replace, str(text))
+
+
 def _clean_history_field(value):
     """历史行字段清洗：去 ANSI、把换行压成空格，保证一条历史只占一行。"""
     return _strip_ansi(str(value)).replace("\r", " ").replace("\n", " ")
@@ -493,7 +546,7 @@ def _format_history_line(entry):
     # 成功时标文件，失败时标错误
     detail = entry.get("filepath") or entry.get("error") or entry.get("out_dir", "")
     detail = _clean_history_field(detail)
-    detail = _redact_url(detail)
+    detail = _redact_url_in_text(detail)
     if len(detail) > MAX_HISTORY_DETAIL:
         detail = detail[:MAX_HISTORY_DETAIL] + "…"
     mark = "[成功]" if status == "success" else ("[取消]" if status == "cancelled" else "[失败]")
@@ -822,6 +875,8 @@ def main():
             # 接管 yt-dlp 自身输出：统一脱敏（token/userinfo）后再打印
             "logger": _CliLogger(),
         }
+        # 源码环境没装 pycryptodomex 时，加密流会回退 ffmpeg 子进程：静默其 stderr 防 token 泄露
+        _harden_external_fallback(ydl_opts)
 
         # 登录态
         if cookies:

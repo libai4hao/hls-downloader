@@ -1235,3 +1235,107 @@ def test_gui_download_sets_timeout_and_fragment_retries(tmp_path, monkeypatch):
     assert captured["fragment_retries"] == gui.h.FRAGMENT_RETRIES
     assert captured["extractor_retries"] == 0
     assert captured["retries"] == 0
+
+
+# --- 历史详情按 URL 片段折叠（不截断 URL 之后的文字）---
+
+def test_format_history_line_detail_keeps_text_after_url_query():
+    line = h._format_history_line({
+        "status": "failed", "title": "t", "id": "i",
+        "url": "https://example.com/v.m3u8?token=A",
+        "error": "HTTP 403 https://cdn.example.com/v.m3u8?token=SECRET&sig=X (retry 3) [hint: check cookies]",
+    })
+    assert "SECRET" not in line and "sig=X" not in line
+    assert "https://cdn.example.com/v.m3u8?<redacted> (retry 3) [hint: check cookies]" in line
+
+
+def test_redact_url_in_text_masks_userinfo_and_trailing_punctuation():
+    value = h._redact_url_in_text(
+        "see (https://u:p@cdn.example.com/a.m3u8?token=T) and "
+        "http://example.com/plain?x=1, done?why")
+    assert value == ("see (https://<redacted>@cdn.example.com/a.m3u8?<redacted>) and "
+                     "http://example.com/plain?<redacted>, done?why")
+
+
+# --- 缺 pycryptodomex 时 ffmpeg 兜底静默（防子进程 stderr 泄露带 token 的 URL）---
+
+def test_has_cryptodome_detects_loaded_module(monkeypatch):
+    monkeypatch.setitem(sys.modules, "Cryptodome", types.ModuleType("Cryptodome"))
+    assert h._has_cryptodome() is True
+
+
+def test_harden_external_fallback_silences_ffmpeg_when_cryptodome_missing(monkeypatch):
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    opts = {}
+    assert h._harden_external_fallback(opts) is True
+    assert opts["external_downloader_args"]["ffmpeg_i"] == ["-loglevel", "quiet"]
+    h._harden_external_fallback(opts)  # 幂等：重复调用不叠加
+    assert opts["external_downloader_args"]["ffmpeg_i"] == ["-loglevel", "quiet"]
+
+
+def test_harden_external_fallback_preserves_existing_args_and_skips_with_cryptodome(monkeypatch):
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    opts = {"external_downloader_args": {"ffmpeg_i": ["-threads", "1"], "ffmpeg_o": ["-x"]}}
+    assert h._harden_external_fallback(opts) is True
+    assert opts["external_downloader_args"]["ffmpeg_i"] == ["-loglevel", "quiet", "-threads", "1"]
+    assert opts["external_downloader_args"]["ffmpeg_o"] == ["-x"]
+
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: True)
+    opts2 = {}
+    assert h._harden_external_fallback(opts2) is False
+    assert opts2 == {}
+
+
+def test_main_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_single(url, name, ydl_opts, *args, **kwargs):
+        captured.update(ydl_opts)
+        return None
+
+    monkeypatch.setattr(h, "_parse_args", lambda: _main_args(out_dir=str(tmp_path)))
+    monkeypatch.setattr(h, "_load_config", lambda: {})
+    monkeypatch.setattr(h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(h, "_has_cryptodome", lambda: False)
+    monkeypatch.setattr(h, "_run_single", fake_single)
+    h.main()
+    assert captured["external_downloader_args"] == {"ffmpeg_i": ["-loglevel", "quiet"]}
+
+
+def test_gui_download_hardens_ffmpeg_fallback_when_cryptodome_missing(tmp_path, monkeypatch):
+    gui = _load_gui()
+    app = gui.App.__new__(gui.App)
+    app.q = queue.Queue()
+    app._qlock = threading.Lock()
+    app.stop_evt = threading.Event()
+    app._tmp_cookie = None
+    captured = {}
+    monkeypatch.setattr(gui, "_build_logger", lambda put: None)
+    monkeypatch.setattr(gui.h, "_setup_ytdlp", lambda: None)
+    monkeypatch.setattr(gui.h, "_find_ffmpeg_dir", lambda: "/fake/ffmpeg/bin")
+    monkeypatch.setattr(gui.h, "_load_config", lambda: {})
+    monkeypatch.setattr(gui.h, "_has_cryptodome", lambda: False)
+
+    def fake_single(url, name, ydl_opts, *args, **kwargs):
+        captured.update(ydl_opts)
+        return None
+
+    monkeypatch.setattr(gui.h, "_run_single", fake_single)
+    app._download(["http://example.com"], str(tmp_path), None, None, None, False)
+    assert captured["external_downloader_args"] == {"ffmpeg_i": ["-loglevel", "quiet"]}
+
+
+# --- GUI 产物自检入口（hls_download_gui.exe --self-test-error-redaction）---
+
+def test_gui_error_redaction_self_test_passes():
+    gui = _load_gui()
+    ok, detail = gui.run_error_redaction_self_test()
+    assert ok is True and detail.startswith("OK")
+
+
+def test_gui_error_redaction_self_test_detects_unredacted_payload(monkeypatch):
+    gui = _load_gui()
+    monkeypatch.setattr(gui.h, "_redact_sensitive_text", lambda text: text)
+    ok, detail = gui.run_error_redaction_self_test()
+    assert ok is False and "SECRET123" in detail

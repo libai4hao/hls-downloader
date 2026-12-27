@@ -26,3 +26,42 @@ jobs:
         run: python -m pip install -r requirements-build.txt
       - name: Run tests
         run: python -m pytest -q
+
+  build-gui-spec:
+    name: Build GUI spec (精简版，外置 ffmpeg)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+      - name: Install locked build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Build build_gui.spec (external FFmpeg)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:HLS_BUNDLE_FFMPEG = "0"
+          pyinstaller --noconfirm --workpath build/pyi-gui --distpath dist build_gui.spec
+          $gui = 'dist/hls_download_gui'
+          if (!(Test-Path (Join-Path $gui 'hls_download_gui.exe'))) { throw "GUI exe missing" }
+          if (Test-Path (Join-Path $gui '_internal/ffmpeg')) { throw "GUI slim build unexpectedly contains bundled FFmpeg" }
+          if (!(Test-Path (Join-Path $gui '_internal/Cryptodome/Cipher'))) { throw "Cryptodome missing from GUI build (AES-128 needs hlsnative)" }
+      - name: Smoke GUI error redaction (artifact exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python tools/smoke_gui_error_redaction.py (Resolve-Path 'dist/hls_download_gui').Path
+          if ($LASTEXITCODE -ne 0) { throw "GUI error redaction smoke test failed" }
+      - name: Smoke GUI startup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $gui = Start-Process -FilePath (Resolve-Path 'dist/hls_download_gui/hls_download_gui.exe') -PassThru
+          Start-Sleep -Seconds 5
+          if ($gui.HasExited -and $gui.ExitCode -ne 0) { throw "GUI startup smoke test failed: $($gui.ExitCode)" }
+          if (!$gui.HasExited) { Stop-Process -Id $gui.Id -Force }
