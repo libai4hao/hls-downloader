@@ -102,6 +102,33 @@
 
 ### 有意保留 / 已知残留（本轮）
 
-- 若运行环境缺少 `Cryptodome`（例如不经 requirements-build.txt、直接拿源码在没装 pycryptodomex 的 Python 下跑），yt-dlp 仍会把加密流交给 ffmpeg 子进程，子进程 stderr 不经 logger、会原样打印带 token 的 URL——这是 yt-dlp 上游 `FFmpegFD` 直通 stderr 的行为；发布产物通过 requirements-build.txt 固定安装 pycryptodomex 规避，源码运行建议 `pip install -r requirements-build.txt`。
-- `tools/smoke_gui_error_redaction.py` 仍从仓库源码 import gui（只验证产物 exe 存在 + 单测同款断言），本轮未改 CI 冒烟结构。
-- `build_gui.spec` 仍无 CI 覆盖、三份 spec 共享逻辑仍为复制粘贴；`_redact_url(detail)` 遇到含 `?` 的错误文本会把其后截断（方向安全，不泄露）。
+- ~~若运行环境缺少 `Cryptodome`（例如不经 requirements-build.txt、直接拿源码在没装 pycryptodomex 的 Python 下跑），yt-dlp 仍会把加密流交给 ffmpeg 子进程，子进程 stderr 不经 logger、会原样打印带 token 的 URL~~：v1.12.5 已兜底——缺 Cryptodome 时 `_harden_external_fallback` 给 ffmpeg 加 `-loglevel quiet` 静默子进程输出，并新增源码运行依赖 `requirements.txt`（见下节）。
+- ~~`tools/smoke_gui_error_redaction.py` 仍从仓库源码 import gui（只验证产物 exe 存在 + 单测同款断言），本轮未改 CI 冒烟结构。~~：v1.12.5 已改为运行产物里的真实 GUI exe 自检（见下节）。
+- ~~`build_gui.spec` 仍无 CI 覆盖、三份 spec 共享逻辑仍为复制粘贴；`_redact_url(detail)` 遇到含 `?` 的错误文本会把其后截断（方向安全，不泄露）。~~：v1.12.5 已处理（见下节）。
+
+---
+
+## 第四轮残留项收尾（v1.12.4 之后，随 v1.12.5 发布）
+
+| # | 原残留项 | 处理 |
+|---|---------|------|
+| 1 | 缺 `Cryptodome` 的源码环境：加密流回退 ffmpeg 子进程，子进程 stderr 原样打印带 token 的 URL | 新增 `_has_cryptodome()` / `_harden_external_fallback(ydl_opts)`：缺 Cryptodome 时给 `external_downloader_args["ffmpeg_i"]` 加 `-loglevel quiet`（幂等，保留既有参数），ffmpeg 子进程静默，失败只报 `ffmpeg exited with code N`（经脱敏 logger）；CLI 与 GUI 的 `ydl_opts` 都调用。新增 `requirements.txt`（`yt-dlp==2026.11.23` + `pycryptodomex==3.24.2`）作为源码运行依赖 |
+| 2 | `tools/smoke_gui_error_redaction.py` 仍从源码 import gui | `gui.py` 新增无显示自检 `run_error_redaction_self_test()` 与 `--self-test-error-redaction <结果文件>` 入口（windowed exe 没有 stdout，结果写文件、退出码 0/1）；冒烟脚本改为运行产物目录里真实的 `hls_download_gui.exe` 自检并校验结果，验证的是打包产物本身 |
+| 3 | `build_gui.spec` 无 CI 覆盖；三份 spec 共享逻辑复制粘贴 | 公共逻辑抽到 `tools/pyinstaller_build_common.py`（`prepare_ytdlp_path` / `bundle_ffmpeg_enabled` / `find_ffmpeg_binaries` / `remove_old_dist` / `collect_ytdlp` / `bundle_binaries` / `unique_entries`），三份 spec 只保留入口脚本、产物名、console 开关与 Analysis/EXE/COLLECT；`test.yml` 新增 `build-gui-spec` job（精简版构建 + `_internal/Cryptodome/Cipher` 断言 + 产物自检 + GUI 启动冒烟）；`release.yml` 三个构建 job 增加 `_internal/Cryptodome/Cipher` 存在性断言 |
+| 4 | `_redact_url(detail)` 遇 `?` 把后续文字一起截断（方向安全但丢信息） | 新增 `_redact_url_in_text(text)`：只对文本里每个 URL 遮 userinfo/折叠查询串（保留尾随标点），其余文字原样保留；`_format_history_line` 的 detail 改用它，url 字段仍用 `_redact_url` |
+
+### 验证
+
+- `pytest -q`：89 passed / 1 skipped（原 72/1，净增 17：历史详情保留尾文 1、`_redact_url_in_text` 标点/userinfo 1、`_has_cryptodome` 1、`_harden_external_fallback` 幂等与保留既有参数 2、CLI/GUI opts 兜底 2、GUI 自检通过/检出未脱敏回归 2、`tests/test_build_common.py` 8）。
+- 源码子进程实跑（`D:\dev\python`，无 pycryptodomex，本地 AES-128 HLS + `?token=SECRET123&sig=XYZ`）：
+  - 成功：exit 0、输出 `ftyp` mp4；stderr 仅 yt-dlp 一行提示「…pycryptodomex is not available; extraction will be delegated to ffmpeg」，stdout/stderr 均无 token（修复前基线 stderr 有 `Input #0, hls, from 'http://…?token=SECRET123&sig=XYZ'`）；
+  - 删掉 key 制造 ffmpeg 失败：exit 1，stderr 仅 `ERROR: ffmpeg exited with code …` 与 `错误：下载失败：…`，无 token、无 ffmpeg 原始 stderr；
+  - 404：exit 1、无 token、无 Traceback。
+- 本地 PyInstaller（`.venv_build`，PyInstaller 6.22.3，`HLS_BUNDLE_FFMPEG=0`，产物到临时目录后清理）：`build_gui.spec` / `build_portable.spec` / `build_cli.spec` 均 exit 0；`_internal/Cryptodome/Cipher` 存在、不含 `_internal/ffmpeg`；`tools/smoke_gui_error_redaction.py` 对 GUI 独立产物与 portable 产物均输出 `OK: messagebox payload redacted (...); dist exe ran (hls_download_gui.exe)`；portable 的 `hls_download.exe` 实跑 AES-128 流 exit 0、出现 `[hlsnative] Total fragments`、stderr 为空、stdout/stderr 无 token、输出 `ftyp`；`HLS_BUNDLE_FFMPEG=1` 且无 ffmpeg 目录时 spec 以 `Bundled build requested, but ffmpeg.exe/ffprobe.exe were not found.` 退出 1。
+- 代码地图：137 处 hls_download/gui 行号引用重映射，49 个函数行范围与 AST 零失配、0 越界；新增 4 个函数行与第 8 节公共构建模块清单。
+
+### 仍保留的边界
+
+- 源码环境缺 `Cryptodome` 时仍走 ffmpeg 子进程（无分片进度、无中途取消、失败没有 ffmpeg 细节）；已用 `requirements.txt` 与 `-loglevel quiet` 兜底，发布包内置 `pycryptodomex` 不受影响。
+- `--self-test-error-redaction` 是 GUI 入口内嵌的隐藏自检参数（不创建窗口、不弹真实对话框），仅冒烟脚本使用。
+- 完整版（内置 ffmpeg）的 `build_cli.spec` / `build_portable.spec` 仍只在 release workflow 的 Windows runner 上验证。

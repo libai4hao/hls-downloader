@@ -19,7 +19,7 @@
 
 - 有仓库 push 权限（`git@github.com:libai4hao/hls-downloader.git`）。
 - 本地 `main` 分支已与 `origin/main` 同步，工作区干净。
-- 触发规则：**只有 push tag（`v*`）才会发 release**；手动 `Run workflow`（workflow_dispatch）只构建 + 上传 artifact，不发 release。另：推送 `main` 或提 PR 会触发 `.github/workflows/test.yml`（只跑 pytest，不打包不发布），先把回归拦在打 tag 之前。
+- 触发规则：**只有 push tag（`v*`）才会发 release**；手动 `Run workflow`（workflow_dispatch）只构建 + 上传 artifact，不发 release。另：推送 `main` 或提 PR 会触发 `.github/workflows/test.yml`（跑 pytest，并用精简版构建 `build_gui.spec` 后对产物做 GUI 脱敏自检与启动冒烟，不打包不发布），先把回归拦在打 tag 之前。
 
 ## 1. 确定版本号
 
@@ -63,9 +63,9 @@ git push origin main --tags
 
 1. **test** 与 **prepare-ffmpeg** 并行（两者互不依赖）：`test` 安装 `requirements-build.txt` 锁定依赖 → 跑 `pytest -q`；`prepare-ffmpeg` 下载固定版本 FFmpeg（gyan.dev essentials，**先校验 SHA256**）→ 解压成 `ffmpeg-*/bin/` 结构 → 作为短期 artifact `verified-ffmpeg` 上传（保留 1 天）；
 2. 三个构建 job **并行**（各自独立 `windows-latest` runner 与独立 `--workpath`），三者都依赖 `test`，含 ffmpeg 的两个还依赖 `prepare-ffmpeg`：
-   - **build-cli** / **build-portable-full**：复用 `verified-ffmpeg`，`HLS_BUNDLE_FFMPEG=1`，跑 CLI `--help`、
-     GUI 弹窗脱敏冒烟（`tools/smoke_gui_error_redaction.py`，无显示环境直接驱动 `__error__` 分支断言弹窗脱敏）与 GUI 启动冒烟；
-   - **build-portable-slim**：只依赖 `test`，不下载 FFmpeg，`HLS_BUNDLE_FFMPEG=0`，构建后断言产物里不含 `_internal/ffmpeg`；
+   - **build-cli** / **build-portable-full**：复用 `verified-ffmpeg`，`HLS_BUNDLE_FFMPEG=1`，跑 CLI `--help`、断言 `_internal/Cryptodome/Cipher` 存在、
+     GUI 弹窗脱敏冒烟（`tools/smoke_gui_error_redaction.py`：运行产物里的真实 `hls_download_gui.exe --self-test-error-redaction`，在 exe 内驱动 `__error__` 分支断言弹窗与日志脱敏）与 GUI 启动冒烟；
+   - **build-portable-slim**：只依赖 `test`，不下载 FFmpeg，`HLS_BUNDLE_FFMPEG=0`，构建后断言产物里不含 `_internal/ffmpeg` 且含 `_internal/Cryptodome/Cipher`；
    - 各自 `Compress-Archive` 压 zip，上传 artifact `release-*`；
 3. **release**（仅 tag 触发，依赖三个构建 job）：合并 artifact → 校验恰好 3 个 zip 且解压非空 → 生成 `SHA256SUMS.txt` → `softprops/action-gh-release` 用 tag 名创建 release（附三个 zip + 校验清单，自动生成 release notes）。
 

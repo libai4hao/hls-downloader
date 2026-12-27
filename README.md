@@ -15,6 +15,7 @@
 |------|------|----------|
 | Python 3.11+ | `python` 在 PATH 即可 |
 | yt-dlp | 系统已装则直接用；否则把 `ytdlp_lib/` 放到脚本同目录/上级目录 |
+| pycryptodomex | yt-dlp 原生解密 AES-128 HLS（`hlsnative`）所需；源码运行建议 `python -m pip install -r requirements.txt`（缺它时仍可下载，但会回退 ffmpeg 子进程：没有分片进度/取消，程序会给 ffmpeg 加 `-loglevel quiet` 静默其输出防止带 token 的 URL 泄露） |
 | ffmpeg | 解压到脚本同目录或上级目录（形如 `ffmpeg-xxx/bin/`），或设环境变量 `FFMPEG_LOCATION` 指向 `bin` |
 
 依赖（yt-dlp、ffmpeg）体积大，**不进 git**，见 [.gitignore](.gitignore)。
@@ -92,12 +93,12 @@ python hls_download.py --batch urls.txt --ua "Mozilla/5.0 ..." --proxy "http://1
 
 ## 打包（可选）
 
-用 PyInstaller 打成**文件夹（onedir）**，双击里面的 exe 即可用（无需装 Python / yt-dlp / ffmpeg）。构建依赖锁定在 `requirements-build.txt`，三个 spec 的作用：
+用 PyInstaller 打成**文件夹（onedir）**，双击里面的 exe 即可用（无需装 Python / yt-dlp / ffmpeg）。构建依赖锁定在 `requirements-build.txt`，三份 spec 的公共逻辑在 `tools/pyinstaller_build_common.py`（ffmpeg 定位校验、清旧产物、`collect_all("yt_dlp")`、TOC 去重），spec 本身只声明入口脚本/产物名/是否 console。三个 spec 的作用：
 
 | spec | 产物 | 说明 |
 |------|------|------|
 | `build_cli.spec` | `dist\hls_download\` | CLI 独立包（控制台窗口，双击无参数进交互式引导） |
-| `build_gui.spec` | `dist\hls_download_gui\` | GUI 独立包（无控制台）；CI 不再发行，仅本地构建用 |
+| `build_gui.spec` | `dist\hls_download_gui\` | GUI 独立包（无控制台）；CI 不再发行，由 `test.yml` 以精简版构建 + 产物自检覆盖 |
 | `build_portable.spec` | `dist\hls_downloader_portable\` | CLI + GUI **共享同一个 `_internal\` 运行时**的组合包 |
 
 内置还是外置 ffmpeg 由环境变量 `HLS_BUNDLE_FFMPEG` 决定（默认 `1` 内置）：
@@ -117,7 +118,7 @@ $env:HLS_BUNDLE_FFMPEG = "0"
 pyinstaller --noconfirm --workpath build/pyi-portable-slim --distpath dist/slim build_portable.spec
 ```
 
-> ℹ️ **yt-dlp 版本来源**：本地构建打包你环境里已安装的 yt-dlp——可以是系统装的，也可以是脚本同目录/上级的 `ytdlp_lib/`（nightly 构建，如 `2026.09.27.232945`）；**GitHub Actions 自动发布**（打 tag `v*` 触发）固定安装 `requirements-build.txt` 里的稳定版（`yt-dlp==2026.11.23`）。这是刻意取舍：CI 用可复现的稳定版，本地可用较新的 nightly。`requirements-build.txt` 同时固定 `pycryptodomex`：AES-128 流由 yt-dlp 原生解密（`hlsnative`），不再把整条流交给 ffmpeg 子进程——子进程的 stderr 不经过日志脱敏，会把带 token 的 URL 原样打到控制台，也拿不到分片进度/取消。
+> ℹ️ **yt-dlp 版本来源**：本地构建打包你环境里已安装的 yt-dlp——可以是系统装的，也可以是脚本同目录/上级的 `ytdlp_lib/`（nightly 构建，如 `2026.09.27.232945`）；**GitHub Actions 自动发布**（打 tag `v*` 触发）固定安装 `requirements-build.txt` 里的稳定版（`yt-dlp==2026.11.23`）。这是刻意取舍：CI 用可复现的稳定版，本地可用较新的 nightly。`requirements-build.txt` 同时固定 `pycryptodomex`：AES-128 流由 yt-dlp 原生解密（`hlsnative`），不再把整条流交给 ffmpeg 子进程——子进程的 stderr 不经过日志脱敏，会把带 token 的 URL 原样打到控制台，也拿不到分片进度/取消。源码运行请装 `requirements.txt`（同样含 `pycryptodomex`）；万一环境里缺它，程序会自动给 ffmpeg 兜底下载器加 `-loglevel quiet` 静默其输出，避免 token 泄露。
 
 产物（**只认 `--distpath` 下的，别点 `build\` 里的**）：
 - `dist\hls_download\hls_download.exe` — CLI 独立版
@@ -154,9 +155,12 @@ hls-downloader/
 ├── build_cli.spec       # PyInstaller 打包 CLI 独立包（onedir）
 ├── build_gui.spec       # PyInstaller 打包 GUI 独立包（onedir）
 ├── build_portable.spec  # PyInstaller 打包 CLI + GUI 共享运行时组合包
+├── requirements.txt     # 源码运行依赖（yt-dlp + pycryptodomex，与构建依赖的运行时项一致）
 ├── requirements-build.txt # 锁定的构建依赖（PyInstaller / yt-dlp / pycryptodomex / pytest）
 ├── BUILDING.md          # 本地构建与 CI 发布说明
-├── SECOND_PASS_REVIEW.md # 第二轮审查与实施记录
+├── SECOND_PASS_REVIEW.md # 多轮审查与实施记录
+├── tools/               # 构建公共模块（pyinstaller_build_common.py）与 CI 冒烟脚本
+├── tests/               # pytest 回归测试
 ├── doc/                 # 文档目录
 │   ├── 发布SOP.md        # 发布流程（版本号 → 打 tag → 自动构建发布）
 │   ├── 功能设计.md       # 功能设计文档（设计决策 / 模块划分 / 数据流）
